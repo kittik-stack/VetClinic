@@ -1,44 +1,16 @@
 'use strict';
 
-/* ===== ДАННЫЕ: демо-набор. Сохраняется в браузере (localStorage), сервер не нужен ===== */
-const KEY = 'healthy-paws-admin-v1';
 const STATUS = { pending: 'Ожидает', confirmed: 'Подтверждена', completed: 'Проведён', cancelled: 'Отменена' };
-const DOCTORS = ['Анна Смирнова', 'Иван Петров', 'Елена Смит'];
+const SPECIES = { dog: 'собака', cat: 'кошка', rodent: 'грызун', bird: 'птица', other: 'другое' };
 
-const seed = () => ({
-  settings: { admin: 'Анна Смирнова', phone: '+375171234567', address: 'г. Минск, ул. Лесная, 12' },
-  seq: { service: 8, appt: 9 },
-  services: [
-    { id: 1, name: 'Первичный осмотр', description: 'Осмотр питомца и оценка общего состояния, план лечения.', price: 45, duration: 30, hidden: false },
-    { id: 2, name: 'Вакцинация', description: 'Комплексные прививки, запись в ветеринарный паспорт.', price: 60, duration: 30, hidden: false },
-    { id: 3, name: 'УЗИ', description: 'Ультразвуковое исследование органов брюшной полости и сердца.', price: 55, duration: 30, hidden: false },
-    { id: 4, name: 'Чистка зубов', description: 'Снятие зубного камня и лечение дёсен под наркозом.', price: 120, duration: 60, hidden: false },
-    { id: 5, name: 'Лабораторные анализы', description: 'Общий и биохимический анализ крови, результат в день сдачи.', price: 35, duration: 20, hidden: false },
-    { id: 6, name: 'Хирургия', description: 'Плановые и экстренные операции любой сложности.', price: 250, duration: 90, hidden: false },
-    { id: 7, name: 'Рентген', description: 'Рентгенография костей и грудной клетки.', price: 50, duration: 30, hidden: true }
-  ],
-  clients: [
-    { id: 1, name: 'Иван Иванов', phone: '+375291234567', email: 'ivan@example.by', pets: ['Бадди (собака)', 'Мурка (кошка)'] },
-    { id: 2, name: 'Мария Кузнецова', phone: '+375441234567', email: 'maria@example.by', pets: ['Рекс (собака)'] },
-    { id: 3, name: 'Алексей Ковальчук', phone: '+375295718204', email: 'alexey.kovalchuk@example.by', pets: ['Бублик (собака)'] },
-    { id: 4, name: 'Анна Мельник', phone: '+375259073346', email: 'anna.melnik@example.by', pets: ['Снежок (кошка)'] },
-    { id: 5, name: 'Сергей Лукашевич', phone: '+375291846270', email: 'sergey.lukashevich@example.by', pets: ['Хомка (грызун)'] }
-  ],
-  appointments: [
-    { id: 1, clientId: 1, pet: 'Бадди', serviceId: 1, doctor: 'Анна Смирнова', date: '2026-10-20T10:00', status: 'completed' },
-    { id: 2, clientId: 1, pet: 'Бадди', serviceId: 2, doctor: 'Анна Смирнова', date: '2026-10-27T11:00', status: 'completed' },
-    { id: 3, clientId: 2, pet: 'Рекс', serviceId: 1, doctor: 'Анна Смирнова', date: '2026-11-09T10:00', status: 'confirmed' },
-    { id: 4, clientId: 1, pet: 'Мурка', serviceId: 3, doctor: 'Иван Петров', date: '2026-11-09T12:00', status: 'pending' },
-    { id: 5, clientId: 3, pet: 'Бублик', serviceId: 2, doctor: 'Анна Смирнова', date: '2026-11-10T09:00', status: 'confirmed' },
-    { id: 6, clientId: 4, pet: 'Снежок', serviceId: 1, doctor: 'Анна Смирнова', date: '2026-11-10T10:30', status: 'cancelled' },
-    { id: 7, clientId: 5, pet: 'Хомка', serviceId: 1, doctor: 'Иван Петров', date: '2026-11-11T11:30', status: 'pending' },
-    { id: 8, clientId: 2, pet: 'Рекс', serviceId: 4, doctor: 'Елена Смит', date: '2026-11-12T14:00', status: 'confirmed' }
-  ]
-});
-
-let db = load();
-function load() { try { return JSON.parse(localStorage.getItem(KEY)) || seed(); } catch (e) { return seed(); } }
-function save() { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) { /* без сохранения тоже работает */ } }
+// Какие кнопки показывать для текущего статуса. Это только удобство интерфейса.
+// Реально переходы проверяет сервер (FROM_STATUSES в app.js).
+const ACTIONS = {
+  pending: [['confirmed', 'Подтвердить'], ['cancelled', 'Отменить']],
+  confirmed: [['completed', 'Провести'], ['cancelled', 'Отменить']],
+  completed: [],
+  cancelled: []
+};
 
 /* ===== ПОМОЩНИКИ ===== */
 const $ = (s) => document.querySelector(s);
@@ -46,184 +18,308 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const money = (n) => Number(n).toLocaleString('ru-RU') + ' BYN';
 const fmtDate = (d) => new Date(d).toLocaleString('ru-RU', { dateStyle: 'medium', timeStyle: 'short' });
 const fmtPhone = (p) => String(p).replace(/^\+375(\d{2})(\d{3})(\d{2})(\d{2})$/, '+375 ($1) $2-$3-$4');
-const initials = (n) => n.split(' ').map((w) => w[0]).slice(0, 2).join('').toUpperCase();
-const clientOf = (id) => db.clients.find((c) => c.id === id);
-const serviceOf = (id) => db.services.find((s) => s.id === id);
+const initials = (n) => String(n).split(' ').filter(Boolean).map((w) => w[0]).slice(0, 2).join('').toUpperCase();
+
+let nav = 0;          // номер текущего экрана: устаревший ответ сервера не перетрёт новый раздел
+let apptFilter = '';
+let services = [];
+let clients = [];
+
+async function api(url, method = 'GET', body) {
+  const res = await fetch(url, {
+    method,
+    headers: body ? { 'Content-Type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    location.href = 'account.html';
+    throw new Error(data.error || 'Необходимо войти');
+  }
+  if (res.status === 403) {
+    showDenied();
+    throw new Error(data.error || 'Недостаточно прав');
+  }
+  if (!res.ok) throw new Error(data.error || 'Что-то пошло не так');
+  return data;
+}
+
+function showDenied() {
+  nav++;
+  $('#menu').style.display = 'none';
+  $('#title').textContent = 'Нет доступа';
+  $('#view').innerHTML = '<div class="empty">Эта страница только для администраторов.</div>';
+}
 
 /* ===== РАЗДЕЛЫ ===== */
-let view = 'services', apptFilter = 'all';
 const VIEWS = {
-  services: { title: 'Управление услугами', render: renderServices, add: true },
   appointments: { title: 'Записи', render: renderAppointments },
-  clients: { title: 'Клиенты', render: renderClients },
-  settings: { title: 'Настройки', render: renderSettings }
+  services: { title: 'Управление услугами', render: renderServices },
+  clients: { title: 'Клиенты', render: renderClients }
 };
 
 function go(name) {
-  view = name;
   $('#title').textContent = VIEWS[name].title;
-  $('#add').classList.toggle('hidden', !VIEWS[name].add);
-  $('#add').style.display = VIEWS[name].add ? '' : 'none';
+  $('#add').style.display = name === 'services' ? '' : 'none';
   document.querySelectorAll('[data-view]').forEach((b) => b.classList.toggle('on', b.dataset.view === name));
   VIEWS[name].render();
 }
 
-function renderSidebar() {
-  $('#me-name').textContent = db.settings.admin;
-  $('#me-ava').textContent = initials(db.settings.admin);
-}
-
-/* --- Каталог услуг --- */
-function renderServices() {
-  $('#view').innerHTML = db.services.length ? `<div class="cards">${db.services.map((s) => `
-    <article class="card ${s.hidden ? 'is-hidden' : ''}">
-      <h3>${esc(s.name)} ${s.hidden ? '<span class="tag">Скрыта</span>' : ''}</h3>
-      <p>${esc(s.description)}</p>
-      <div class="card__meta"><span>${money(s.price)}</span><span>${s.duration} мин</span></div>
-      <div class="card__act">
-        <button class="link" data-act="edit" data-id="${s.id}">Ред.</button>
-        <button class="link" data-act="toggle" data-id="${s.id}">${s.hidden ? 'Показать' : 'Скрыть'}</button>
-      </div>
-    </article>`).join('')}</div>` : '<div class="empty">Услуг пока нет. Добавьте первую.</div>';
-}
-
-function serviceForm(s) {
-  const v = s || { name: '', description: '', price: '', duration: 30, hidden: false };
-  $('#dlg-body').innerHTML = `
-    <h3>${s ? 'Редактирование услуги' : 'Новая услуга'}</h3>
-    <form class="form" id="svc-form" novalidate>
-      <label>Название <input name="name" value="${esc(v.name)}"></label>
-      <label>Описание <textarea name="description" rows="3">${esc(v.description)}</textarea></label>
-      <div class="two">
-        <label>Цена, BYN <input name="price" type="number" min="0" step="0.5" value="${esc(v.price)}"></label>
-        <label>Длительность, мин <input name="duration" type="number" min="5" step="5" value="${esc(v.duration)}"></label>
-      </div>
-      <label class="chk"><input type="checkbox" name="visible" ${v.hidden ? '' : 'checked'}> Показывать на сайте</label>
-      <p class="err"></p>
-      <div class="row"><button class="btn">Сохранить</button><button type="button" class="link" data-close>Отмена</button></div>
-    </form>`;
-  $('#dlg').showModal();
-  $('#svc-form').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const f = e.target.elements;
-    const data = { name: f.name.value.trim(), description: f.description.value.trim(), price: parseFloat(f.price.value), duration: parseInt(f.duration.value, 10), hidden: !f.visible.checked };
-    const err = !data.name ? 'Введите название'
-      : !(data.price >= 0) ? 'Укажите цену (0 или больше)'
-      : !(data.duration > 0) ? 'Укажите длительность в минутах' : '';
-    if (err) return (e.target.querySelector('.err').textContent = err);
-    if (s) Object.assign(s, data);
-    else db.services.push({ id: db.seq.service++, ...data });
-    save(); $('#dlg').close(); renderServices();
-  });
-}
-
 /* --- Записи --- */
 function renderAppointments() {
-  const list = db.appointments.filter((a) => apptFilter === 'all' || a.status === apptFilter)
-    .sort((a, b) => b.date.localeCompare(a.date));
+  const t = ++nav;
   $('#view').innerHTML = `
     <div class="toolbar">
       <label class="row muted">Показать:
         <select class="sm" id="appt-filter">
-          <option value="all">Все записи</option>
-          ${Object.entries(STATUS).map(([k, t]) => `<option value="${k}" ${apptFilter === k ? 'selected' : ''}>${t}</option>`).join('')}
+          <option value="">Все записи</option>
+          ${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${apptFilter === k ? 'selected' : ''}>${v}</option>`).join('')}
         </select>
       </label>
     </div>
-    <div class="tbl"><table>
-      <tr><th>Дата и время</th><th>Клиент</th><th>Питомец</th><th>Услуга</th><th>Врач</th><th>Статус</th><th></th></tr>
-      ${list.map((a) => {
-        const c = clientOf(a.clientId), s = serviceOf(a.serviceId);
-        return `<tr>
-          <td>${fmtDate(a.date)}</td>
-          <td>${esc(c ? c.name : '—')}<span class="sub">${c ? fmtPhone(c.phone) : ''}</span></td>
-          <td>${esc(a.pet)}</td><td>${esc(s ? s.name : '—')}</td><td>${esc(a.doctor)}</td>
-          <td><select class="sm" data-status="${a.id}">${Object.entries(STATUS).map(([k, t]) => `<option value="${k}" ${a.status === k ? 'selected' : ''}>${t}</option>`).join('')}</select></td>
-          <td class="act"><button class="link danger" data-act="del-appt" data-id="${a.id}">Удалить</button></td></tr>`;
-      }).join('') || '<tr><td colspan="7" class="muted">Записей с таким статусом нет</td></tr>'}
-    </table></div>`;
+    <div id="appt-table"><p class="muted">Загрузка…</p></div>`;
+  loadAppointments(t);
 }
 
-/* --- Клиенты (с историей посещений) --- */
-function renderClients() {
-  $('#view').innerHTML = `<div class="tbl"><table>
-    <tr><th>Клиент</th><th>Телефон</th><th>Email</th><th>Питомцы</th><th>Визитов</th><th></th></tr>
-    ${db.clients.map((c) => `<tr>
-      <td><b>${esc(c.name)}</b></td><td>${fmtPhone(c.phone)}</td><td>${esc(c.email)}</td>
-      <td>${esc(c.pets.join(', '))}</td>
-      <td>${db.appointments.filter((a) => a.clientId === c.id && a.status !== 'cancelled').length}</td>
-      <td class="act"><button class="link" data-act="history" data-id="${c.id}">История</button></td></tr>`).join('')}
-  </table></div>`;
+function actionsHtml(a) {
+  const list = ACTIONS[a.status] || [];
+  if (!list.length) return '<span class="muted">—</span>';
+  return `<div class="row" style="justify-content:flex-end">${list.map(([to, label]) =>
+    `<button class="link${to === 'cancelled' ? ' danger' : ''}" data-act="status" data-id="${a.appointment_id}" data-to="${to}">${label}</button>`
+  ).join('')}</div>`;
 }
 
-function showHistory(id) {
-  const c = clientOf(id);
-  const visits = db.appointments.filter((a) => a.clientId === id).sort((a, b) => b.date.localeCompare(a.date));
+async function loadAppointments(t) {
+  try {
+    const url = '/api/admin/appointments' + (apptFilter ? `?status=${encodeURIComponent(apptFilter)}` : '');
+    const list = await api(url);
+    const box = $('#appt-table');
+    if (t !== nav || !box) return;
+    box.innerHTML = list.length ? `<div class="tbl"><table>
+      <tr><th>Дата и время</th><th>Клиент</th><th>Питомец</th><th>Услуги</th><th>Врач</th><th>Статус</th><th></th></tr>
+      ${list.map((a) => `<tr>
+        <td>${fmtDate(a.starts_at)}</td>
+        <td>${esc(a.client_name)}<span class="sub">${esc(fmtPhone(a.client_phone))}</span></td>
+        <td>${esc(a.pet_name)}</td>
+        <td>${esc(a.services || '—')}<span class="sub">${money(a.total)}</span></td>
+        <td>${esc(a.doctor_name)}</td>
+        <td><span class="tag ${esc(a.status)}">${esc(STATUS[a.status] || a.status)}</span></td>
+        <td class="act">${actionsHtml(a)}</td>
+      </tr>`).join('')}
+    </table></div>` : '<div class="empty">Записей нет</div>';
+  } catch (err) {
+    const box = $('#appt-table');
+    if (t === nav && box) box.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+async function changeStatus(btn, id, to) {
+  if (to === 'cancelled' && !confirm('Отменить запись? Время снова станет доступным для записи.')) return;
+  btn.disabled = true;                                   // защита от двойного клика
+  try {
+    await api(`/api/admin/appointments/${id}/status`, 'PATCH', { status: to });
+  } catch (err) {
+    alert(err.message);                                  // например, 409: статус уже изменил другой админ
+  }
+  loadAppointments(nav);                                 // всегда перечитываем: показываем правду сервера
+}
+
+/* --- Услуги --- */
+let options = { categories: [], specialists: [] };
+
+async function renderServices() {
+  const t = ++nav;
+  $('#view').innerHTML = '<p class="muted">Загрузка…</p>';
+  try {
+    const list = await api('/api/admin/services');
+    if (t !== nav) return;
+    services = list;
+    $('#view').innerHTML = list.length ? `<div class="cards">${list.map((s) => `
+      <article class="card ${s.is_active ? '' : 'is-hidden'}">
+        <h3>${esc(s.name)}
+          ${s.is_active ? '' : '<span class="tag">Скрыта</span>'}
+          ${s.specialist_ids.length ? '' : '<span class="tag">Нет врачей</span>'}</h3>
+        <p>${esc(s.description)}</p>
+        <div class="card__meta"><span>${esc(s.category_name)}</span><span>${money(s.price)}</span><span>${s.duration_min} мин</span></div>
+        <div class="card__act">
+          <button class="link" data-act="edit" data-id="${s.id}">Ред.</button>
+          <button class="link" data-act="toggle" data-id="${s.id}">${s.is_active ? 'Скрыть' : 'Показать'}</button>
+        </div>
+      </article>`).join('')}</div>` : '<div class="empty">Услуг пока нет. Добавьте первую.</div>';
+  } catch (err) {
+    if (t === nav) $('#view').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+// Справочники (категории, врачи) подгружаем при каждом открытии формы, чтобы они были свежими.
+async function openServiceForm(s) {
+  try {
+    options = await api('/api/admin/service-options');
+  } catch (err) {
+    alert(err.message);
+    return;
+  }
+  serviceForm(s);
+}
+
+function serviceForm(s) {
+  const v = s || { name: '', description: '', category_id: '', price: '', duration_min: 30, specialist_ids: [] };
   $('#dlg-body').innerHTML = `
-    <h3>${esc(c.name)}</h3>
-    <p class="muted" style="margin-bottom:12px">${fmtPhone(c.phone)} · ${esc(c.email)}</p>
-    ${visits.map((a) => {
-      const s = serviceOf(a.serviceId);
-      return `<div class="visit"><div class="visit__top"><span>${fmtDate(a.date)}</span><span class="tag ${a.status}">${STATUS[a.status]}</span></div>
-        <span>${esc(a.pet)} · ${esc(s ? s.name : '—')}</span><span class="muted">${esc(a.doctor)}${s ? ' · ' + money(s.price) : ''}</span></div>`;
-    }).join('') || '<p class="muted">Посещений пока не было.</p>'}
-    <div class="row" style="margin-top:16px"><button class="btn btn--line" data-close>Закрыть</button></div>`;
+    <h3>${s ? 'Редактирование услуги' : 'Новая услуга'}</h3>
+    <form class="form" id="svc-form" novalidate>
+      <label>Название <input name="name" value="${esc(v.name)}"></label>
+      <label>Категория
+        <select name="category_id">
+          <option value="">Выберите…</option>
+          ${options.categories.map((c) => `<option value="${c.id}" ${c.id === v.category_id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+        </select>
+      </label>
+      <label>Описание <textarea name="description" rows="3">${esc(v.description)}</textarea></label>
+      <div class="two">
+        <label>Цена, BYN <input name="price" type="number" min="0" step="0.5" value="${esc(v.price)}"></label>
+        <label>Длительность, мин <input name="duration_min" type="number" min="5" step="5" value="${esc(v.duration_min)}"></label>
+      </div>
+      <div>
+        <span class="lbl">Врачи, которые оказывают услугу</span>
+        <div class="checks">
+          ${options.specialists.map((d) => `
+            <label class="chk"><input type="checkbox" name="specialist" value="${d.id}" ${v.specialist_ids.includes(d.id) ? 'checked' : ''}>
+              ${esc(d.full_name)} — ${esc(d.specialization)}${d.is_active ? '' : ' (неактивен)'}</label>`).join('') || '<span class="muted">Врачей пока нет</span>'}
+        </div>
+        <span class="muted">Без врача услугу нельзя забронировать.</span>
+      </div>
+      <p class="err"></p>
+      <div class="row"><button class="btn">Сохранить</button><button type="button" class="link" data-close>Отмена</button></div>
+    </form>`;
   $('#dlg').showModal();
+
+  $('#svc-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const err = e.target.querySelector('.err');
+    const btn = e.target.querySelector('.btn');
+    btn.disabled = true;
+    try {
+      // Границы значений проверяет сервер; здесь только собираем данные.
+      const body = {
+        name: fd.get('name'),
+        description: fd.get('description'),
+        category_id: fd.get('category_id'),
+        price: fd.get('price'),
+        duration_min: fd.get('duration_min'),
+        specialist_ids: fd.getAll('specialist').map(Number)
+      };
+      if (s) await api(`/api/admin/services/${s.id}`, 'PATCH', body);
+      else await api('/api/admin/services', 'POST', body);
+      $('#dlg').close();
+      renderServices();
+    } catch (ex) {
+      err.textContent = ex.message;
+      btn.disabled = false;
+    }
+  });
 }
 
-/* --- Настройки --- */
-function renderSettings() {
-  const st = db.settings;
-  $('#view').innerHTML = `
-    <form class="panel form" id="set-form" novalidate>
-      <label>Имя администратора <input name="admin" value="${esc(st.admin)}"></label>
-      <label>Телефон клиники <input name="phone" value="${esc(fmtPhone(st.phone))}" placeholder="+375 (17) 123-45-67"></label>
-      <label>Адрес <input name="address" value="${esc(st.address)}"></label>
-      <p class="err"></p>
-      <div class="row"><button class="btn">Сохранить</button><button type="button" class="link danger" id="reset">Сбросить демо-данные</button></div>
-    </form>`;
-  $('#set-form').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const f = e.target.elements, phone = f.phone.value.replace(/[^\d+]/g, '');
-    const err = f.admin.value.trim().length < 2 ? 'Введите имя администратора'
-      : !/^\+375\d{9}$/.test(phone) ? 'Телефон в формате +375 (17) 123-45-67' : '';
-    const box = e.target.querySelector('.err');
-    if (err) return (box.textContent = err);
-    db.settings = { admin: f.admin.value.trim(), phone, address: f.address.value.trim() };
-    save(); renderSidebar();
-    box.className = 'ok'; box.textContent = 'Сохранено';
-  });
-  $('#reset').addEventListener('click', () => {
-    if (confirm('Вернуть демо-данные? Все изменения будут потеряны.')) { db = seed(); save(); renderSidebar(); go('services'); }
-  });
+async function toggleService(id) {
+  const s = services.find((x) => x.id === id);
+  if (!s) return;
+  try {
+    await api(`/api/admin/services/${id}`, 'PATCH', { is_active: !s.is_active });
+  } catch (err) {
+    alert(err.message);
+  }
+  renderServices();
+}
+
+
+/* --- Клиенты --- */
+async function renderClients() {
+  const t = ++nav;
+  $('#view').innerHTML = '<p class="muted">Загрузка…</p>';
+  try {
+    const list = await api('/api/admin/clients');
+    if (t !== nav) return;
+    clients = list;
+    $('#view').innerHTML = list.length ? `<div class="tbl"><table>
+      <tr><th>Клиент</th><th>Телефон</th><th>Email</th><th>Питомцы</th><th>Визитов</th><th></th></tr>
+      ${list.map((c) => `<tr>
+        <td><b>${esc(c.full_name)}</b></td>
+        <td>${esc(fmtPhone(c.phone))}</td>
+        <td>${esc(c.email)}</td>
+        <td>${esc(c.pets.map((p) => `${p.name} (${SPECIES[p.species] || p.species})`).join(', ') || '—')}</td>
+        <td>${c.visits}</td>
+        <td class="act"><button class="link" data-act="history" data-id="${c.id}">История</button></td>
+      </tr>`).join('')}
+    </table></div>` : '<div class="empty">Клиентов пока нет.</div>';
+  } catch (err) {
+    if (t === nav) $('#view').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+async function showHistory(id) {
+  const c = clients.find((x) => x.id === id);
+  if (!c) return;
+  $('#dlg-body').innerHTML = `<h3>${esc(c.full_name)}</h3><p class="muted">Загрузка…</p>`;
+  $('#dlg').showModal();
+  try {
+    const visits = await api(`/api/admin/appointments?client_id=${id}`);
+    $('#dlg-body').innerHTML = `
+      <h3>${esc(c.full_name)}</h3>
+      <p class="muted" style="margin-bottom:12px">${esc(fmtPhone(c.phone))} · ${esc(c.email)}</p>
+      ${visits.map((a) => `
+        <div class="visit">
+          <div class="visit__top"><span>${fmtDate(a.starts_at)}</span><span class="tag ${esc(a.status)}">${esc(STATUS[a.status] || a.status)}</span></div>
+          <span>${esc(a.pet_name)} · ${esc(a.services || '—')}</span>
+          <span class="muted">${esc(a.doctor_name)} · ${money(a.total)}</span>
+        </div>`).join('') || '<p class="muted">Посещений пока не было.</p>'}
+      <div class="row" style="margin-top:16px"><button class="btn btn--line" data-close>Закрыть</button></div>`;
+  } catch (err) {
+    $('#dlg-body').innerHTML = `<h3>${esc(c.full_name)}</h3><p class="err">${esc(err.message)}</p>
+      <div class="row"><button class="btn btn--line" data-close>Закрыть</button></div>`;
+  }
 }
 
 /* ===== СОБЫТИЯ ===== */
-document.addEventListener('click', (e) => {
-  const t = e.target.closest('button, [data-view]');
+document.addEventListener('click', async (e) => {
+  const t = e.target.closest('button');
   if (!t) return;
   if (t.dataset.view) return go(t.dataset.view);
   if (t.hasAttribute('data-close')) return $('#dlg').close();
+
   const id = Number(t.dataset.id);
   switch (t.dataset.act) {
-    case 'edit': serviceForm(serviceOf(id)); break;
-    case 'toggle': { const s = serviceOf(id); s.hidden = !s.hidden; save(); renderServices(); break; }
+    case 'status': changeStatus(t, id, t.dataset.to); break;
+case 'edit': { const s = services.find((x) => x.id === id); if (s) openServiceForm(s); break; }    case 'toggle': toggleService(id); break;
     case 'history': showHistory(id); break;
-    case 'del-appt':
-      if (confirm('Удалить запись?')) { db.appointments = db.appointments.filter((a) => a.id !== id); save(); renderAppointments(); }
+    case 'site': location.href = '/'; break;
+    case 'logout':
+      try { await api('/api/auth/logout', 'POST'); } catch (err) { /* всё равно уходим */ }
+      location.href = '/';
       break;
   }
 });
-$('#add').addEventListener('click', () => serviceForm(null));
-$('#dlg').addEventListener('click', (e) => { if (e.target === $('#dlg')) $('#dlg').close(); });   // клик по фону закрывает окно
+
+$('#dlg').addEventListener('click', (e) => { if (e.target === $('#dlg')) $('#dlg').close(); });
+$('#add').addEventListener('click', () => openServiceForm(null));
 
 document.addEventListener('change', (e) => {
-  if (e.target.id === 'appt-filter') { apptFilter = e.target.value; renderAppointments(); }
-  if (e.target.dataset.status) {
-    db.appointments.find((a) => a.id === Number(e.target.dataset.status)).status = e.target.value;
-    save();
+  if (e.target.id === 'appt-filter') {
+    apptFilter = e.target.value;
+    loadAppointments(nav);
   }
 });
 
-renderSidebar();
-go('services');
+async function init() {
+  try {
+    const { user } = await api('/api/auth/me');
+    if (!user) { location.href = 'account.html'; return; }
+    if (user.role !== 'admin') return showDenied();
+    $('#me-name').textContent = user.full_name;
+    $('#me-ava').textContent = initials(user.full_name);
+    go('appointments');
+  } catch (err) {
+    $('#view').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+init();

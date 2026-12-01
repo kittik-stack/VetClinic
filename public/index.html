@@ -20,7 +20,7 @@
         <a href="#services" class="nav__link">Услуги</a>
         <a href="#doctors" class="nav__link">Врачи</a>
         <a href="#reviews" class="nav__link">Отзывы</a>
-        <a href="#booking" class="nav__link">Контакты</a>
+        <a href="account.html" class="btn btn--primary">Записаться онлайн</a>
 <div id="auth-nav" class="nav__cta">
   <a href="account.html" class="btn btn--primary">Войти</a>
 </div>
@@ -93,60 +93,21 @@
       </div>
     </section>
  
-    <section class="section section--alt" id="booking">
-      <div class="container booking">
-        <div class="booking__info">
-          <p class="eyebrow">Запись на приём</p>
-          <h2 class="section__title">Запишитесь онлайн за минуту</h2>
-          <p class="muted">Мы перезвоним, чтобы подтвердить время визита.</p>
-          <ul class="contacts">
-            <li><span class="contacts__label">Адрес</span>г. Минск, пр. Независимости, 95</li>
-            <li><span class="contacts__label">Телефон</span><a href="tel:+375171234567">+375 (17) 123-45-67</a></li>
-          </ul>
-        </div>
- 
-        <form class="form" id="booking-form" novalidate>
-          <div class="field">
-            <label for="name">Ваше имя</label>
-            <input type="text" id="name" name="name" placeholder="Анна" autocomplete="name">
-            <small class="error"></small>
-          </div>
-          <div class="field">
-            <label for="phone">Телефон</label>
-            <input type="tel" id="phone" name="phone" placeholder="+375 (29) 123-45-67" autocomplete="tel">
-            <small class="error"></small>
-          </div>
-          <div class="field">
-            <label for="pet">Питомец</label>
-            <select id="pet" name="pet">
-              <option value="">Выберите...</option>
-              <option>Собака</option>
-              <option>Кошка</option>
-              <option>Грызун</option>
-              <option>Другое</option>
-            </select>
-            <small class="error"></small>
-          </div>
-          <div class="field">
-            <label for="service">Услуга</label>
-            <select id="service" name="service"><option value="">Выберите...</option></select>
-            <small class="error"></small>
-          </div>
-          <div class="field">
-            <label for="doctor">Врач</label>
-            <select id="doctor" name="doctor"><option value="">Выберите...</option></select>
-            <small class="error"></small>
-          </div>
-          <div class="field">
-            <label for="date">Дата визита</label>
-            <input type="date" id="date" name="date">
-            <small class="error"></small>
-          </div>
-          <button type="submit" class="btn btn--primary btn--block">Записаться</button>
-          <p class="form__status" id="form-status" role="status" aria-live="polite"></p>
-        </form>
-      </div>
-    </section>
+<section class="section section--alt" id="booking">
+  <div class="container booking">
+    <div class="booking__info">
+      <p class="eyebrow">Запись на приём</p>
+      <h2 class="section__title">Запишитесь онлайн за минуту</h2>
+      <p class="muted">Выберите питомца, услугу и время в личном кабинете, а мы подтвердим запись.</p>
+      <a href="account.html" class="btn btn--primary booking__cta">Записаться онлайн</a>
+    </div>
+
+    <ul class="contacts">
+      <li><span class="contacts__label">Адрес</span>г. Минск, пр. Независимости, 95</li>
+      <li><span class="contacts__label">Телефон</span><a href="tel:+375171234567">+375 (17) 123-45-67</a></li>
+    </ul>
+  </div>
+</section>
   </main>
  
   <footer class="footer">

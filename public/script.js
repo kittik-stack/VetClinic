@@ -107,12 +107,7 @@ function renderReviews() {
     </article>`).join('');
 }
  
-function fillSelects(services, doctors) {
-  $('#service').insertAdjacentHTML('beforeend',
-    services.map((s) => `<option value="${s.id}">${s.name}</option>`).join(''));
-  $('#doctor').insertAdjacentHTML('beforeend',
-    doctors.map((d) => `<option value="${d.id}">${d.full_name} — ${d.specialization}</option>`).join(''));
-}
+
  
 async function checkAuth() {
   const authNav = $('#auth-nav');
@@ -123,9 +118,9 @@ async function checkAuth() {
     const { user } = await res.json();
     if (!user) return;
 
-    authNav.innerHTML = `
-      <a href="account.html" class="nav__user">${esc(user.full_name)}</a>
-      <button id="logout-btn-main" class="btn btn--outline">Выйти</button>`;
+authNav.innerHTML = `
+  <a href="account.html" class="nav__user" title="${esc(user.full_name)}">${esc(user.full_name)}</a>
+  <button id="logout-btn-main" class="btn btn--outline">Выйти</button>`;
 
     $('#logout-btn-main').addEventListener('click', async () => {
       await fetch('/api/auth/logout', { method: 'POST' });
@@ -164,67 +159,15 @@ function initSmoothScroll() {
   });
 }
  
-function initForm() {
-  const form = $('#booking-form');
-  const status = $('#form-status');
-  const dateInput = $('#date');
- 
-  const today = new Date();
-  today.setMinutes(today.getMinutes() - today.getTimezoneOffset());
-  const todayStr = today.toISOString().split('T')[0];
-  dateInput.min = todayStr;
- 
-  const rules = {
-    name: (v) => (v.trim().length < 2 ? 'Введите имя (минимум 2 символа)' : ''),
-    phone: (v) => (/^\+375\d{9}$/.test(v.replace(/[^\d+]/g, '')) ? '' : 'Телефон в формате +375 (29) 123-45-67'),
-    pet: (v) => (v ? '' : 'Выберите питомца'),
-    service: (v) => (v ? '' : 'Выберите услугу'),
-    doctor: (v) => (v ? '' : 'Выберите врача'),
-    date: (v) => (!v ? 'Укажите дату' : v < todayStr ? 'Дата не может быть в прошлом' : '')
-  };
- 
-  function validateField(name) {
-    const input = form.elements[name];
-    const message = rules[name](input.value);
-    const field = input.closest('.field');
-    field.classList.toggle('has-error', Boolean(message));
-    field.querySelector('.error').textContent = message;
-    return !message;
-  }
- 
-  Object.keys(rules).forEach((name) => {
-    form.elements[name].addEventListener('input', () => validateField(name));
-    form.elements[name].addEventListener('change', () => validateField(name));
-  });
- 
-  form.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const allValid = Object.keys(rules).map(validateField).every(Boolean);
- 
-    status.className = 'form__status';
-    if (!allValid) {
-      status.textContent = 'Пожалуйста, исправьте ошибки в форме.';
-      status.classList.add('is-error');
-      return;
-    }
- 
-    const name = form.elements.name.value.trim();
-    status.textContent = `Спасибо, ${name}! Мы получили заявку и скоро перезвоним.`;
-    status.classList.add('is-success');
-    form.reset();
-  });
-}
  
 document.addEventListener('DOMContentLoaded', async () => {
   renderReviews();
   initBurger();
   initSmoothScroll();
-  initForm();
   attachImageFallback();
   checkAuth();
 
   const [servicesData, doctorsData] = await Promise.all([getServices(), getDoctors()]);
   renderServices(servicesData);
   renderDoctors(doctorsData);
-  fillSelects(servicesData, doctorsData);
 });

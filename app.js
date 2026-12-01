@@ -15,6 +15,15 @@ const { HttpError } = require('./errors');
 const registrationChain = require('./validation/registrationChain');
 const loginChain = require('./validation/loginChain');
 
+const APPT_STATUSES = ['pending', 'confirmed', 'completed', 'cancelled'];
+const STATUS_RU = { pending: 'Ожидает', confirmed: 'Подтверждена', completed: 'Проведён', cancelled: 'Отменена' };
+const FROM_STATUSES = {
+  confirmed: ['pending'],
+  completed: ['confirmed'],
+  cancelled: ['pending', 'confirmed']
+};
+
+
 if (!process.env.SECRET) {
   throw new Error('SECRET не задан в .env');
 }
@@ -37,6 +46,30 @@ function requireAuth(req, res, next) {
     return res.status(401).json({ error: 'Необходимо войти в систему' });
   }
   next();
+}
+async function requireAdmin(req, res, next) {
+  try {
+    if (!req.session.userId) {
+      return res.status(401).json({ error: 'Необходимо войти в систему' });   // не вошёл
+    }
+    const result = await pool.query('SELECT role FROM users WHERE id = $1', [req.session.userId]);
+    if (result.rows[0]?.role !== 'admin') {
+      return res.status(403).json({ error: 'Недостаточно прав' });             // вошёл, но не админ
+    }
+    next();
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Ошибка сервера' });
+  }
+}
+app.use('/api/admin', requireAdmin);
+
+function sendError(res, err, fallback) {
+  if (err instanceof HttpError) {
+    return res.status(err.status).json({ error: err.message });
+  }
+  console.error(err);
+  res.status(500).json({ error: fallback });
 }
 
 async function checkDb() {
@@ -371,6 +404,268 @@ app.get('/api/slots', async (req, res) => {
     }
     console.error(err);
     res.status(500).json({ error: 'Не удалось получить расписание' });
+  }
+});
+
+app.get('/api/admin/appointments', async (req, res) => {
+  try {
+    const { status } = req.query;
+    if (status !== undefined && !APPT_STATUSES.includes(status)) {
+      throw new HttpError(400, 'Недопустимый статус');
+    }
+
+    let clientId = null;                                // нужен для истории клиента
+    if (req.query.client_id !== undefined) {
+      clientId = Number(req.query.client_id);
+      if (!Number.isInteger(clientId) || clientId <= 0) {
+        throw new HttpError(400, 'Некорректный client_id');
+      }
+    }
+
+    const result = await pool.query(
+      `SELECT a.id AS appointment_id,
+              a.status,
+              u.id AS client_id,
+              u.full_name AS client_name,
+              u.phone AS client_phone,
+              p.name AS pet_name,
+              d.full_name AS doctor_name,
+              sl.starts_at,
+              sl.ends_at,
+              COALESCE(string_agg(s.name, ', ' ORDER BY s.name), '') AS services,
+              COALESCE(sum(aps.price_at_booking), 0) AS total
+         FROM appointments a
+         JOIN users u ON u.id = a.client_id
+         JOIN pets p ON p.id = a.pet_id
+         JOIN slots sl ON sl.id = a.slot_id
+         JOIN specialists d ON d.id = sl.specialist_id
+         LEFT JOIN appointment_services aps ON aps.appointment_id = a.id
+         LEFT JOIN services s ON s.id = aps.service_id
+        WHERE a.status = COALESCE($1, a.status)
+          AND a.client_id = COALESCE($2, a.client_id)
+        GROUP BY a.id, u.id, p.name, d.full_name, sl.starts_at, sl.ends_at
+        ORDER BY sl.starts_at DESC`,
+      [status ?? null, clientId]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    sendError(res, err, 'Не удалось получить записи');
+  }
+});
+
+app.patch('/api/admin/appointments/:id/status', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const status = req.body?.status;
+
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Некорректный id записи');
+    if (!Object.hasOwn(FROM_STATUSES, status)) throw new HttpError(400, 'Недопустимый статус');
+
+    const result = await pool.query(
+      `UPDATE appointments
+          SET status = $2
+        WHERE id = $1 AND status = ANY($3)
+        RETURNING id AS appointment_id, status`,
+      [id, status, FROM_STATUSES[status]]
+    );
+    if (result.rowCount === 0) {
+      const current = await pool.query('SELECT status FROM appointments WHERE id = $1', [id]);
+      if (!current.rowCount) throw new HttpError(404, 'Запись не найдена');
+      const from = STATUS_RU[current.rows[0].status] || current.rows[0].status;
+      throw new HttpError(409, `Нельзя перевести запись из статуса «${from}» в «${STATUS_RU[status]}»`);
+    }
+    res.json(result.rows[0]);
+  } catch (err) {
+    sendError(res, err, 'Не удалось изменить статус');
+  }
+});
+
+
+
+// --- Услуги ---
+const toNum = (v) => (v === null || v === undefined || v === '' || typeof v === 'boolean') ? NaN : Number(v);
+
+// Проверяет и приводит тело запроса. partial = true для PATCH: проверяются только присланные поля.
+// Фронтенд тоже проверяет форму, но это лишь удобство: запрос можно отправить и мимо страницы.
+function parseServiceBody(body, partial) {
+  const b = body ?? {};
+  const out = {};
+  const want = (k) => !partial || Object.hasOwn(b, k);
+
+  if (want('name')) {
+    out.name = String(b.name ?? '').trim();
+    if (!out.name) throw new HttpError(400, 'Введите название услуги');
+  }
+  if (want('description')) out.description = String(b.description ?? '').trim();
+  if (want('category_id')) {
+    out.category_id = toNum(b.category_id);
+    if (!Number.isInteger(out.category_id) || out.category_id <= 0) throw new HttpError(400, 'Выберите категорию');
+  }
+  if (want('price')) {
+    out.price = toNum(b.price);
+    if (!Number.isFinite(out.price) || out.price < 0 || out.price > 1000000) {
+      throw new HttpError(400, 'Цена: число от 0 до 1 000 000');
+    }
+  }
+  if (want('duration_min')) {
+    out.duration_min = toNum(b.duration_min);
+    if (!Number.isInteger(out.duration_min) || out.duration_min <= 0 || out.duration_min > 1440) {
+      throw new HttpError(400, 'Длительность: целое число минут от 1 до 1440');
+    }
+  }
+  if (Object.hasOwn(b, 'is_active')) {
+    if (typeof b.is_active !== 'boolean') throw new HttpError(400, 'is_active должен быть true или false');
+    out.is_active = b.is_active;
+  }
+  if (Object.hasOwn(b, 'specialist_ids')) {
+    const ids = Array.isArray(b.specialist_ids) ? b.specialist_ids.map(toNum) : null;
+    if (!ids || !ids.every((n) => Number.isInteger(n) && n > 0)) {
+      throw new HttpError(400, 'Некорректный список врачей');
+    }
+    out.specialist_ids = [...new Set(ids)];   // без дублей: иначе нарушится PK (specialist_id, service_id)
+  }
+  return out;
+}
+
+// COMMIT при успехе, ROLLBACK при любой ошибке, соединение всегда возвращается в пул.
+async function inTransaction(fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => { });
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// Полностью заменяет список врачей услуги. Уже созданные записи не затрагиваются:
+// appointment_services ссылается на услугу, а не на связь «врач ↔ услуга».
+async function setServiceSpecialists(client, serviceId, ids) {
+  await client.query('DELETE FROM specialist_services WHERE service_id = $1', [serviceId]);
+  if (ids.length) {
+    await client.query(
+      `INSERT INTO specialist_services (specialist_id, service_id)
+       SELECT unnest($1::int[]), $2::int`,
+      [ids, serviceId]
+    );
+  }
+}
+
+function serviceError(res, err, fallback) {
+  if (err.code === '23505') return res.status(409).json({ error: 'Услуга с таким названием уже есть' });
+  if (err.code === '23503') return res.status(400).json({ error: 'Категория или врач не найдены' });
+  sendError(res, err, fallback);
+}
+
+app.get('/api/admin/services', async (req, res) => {
+  try {
+    // В отличие от публичного /api/services, здесь и скрытые услуги (is_active = false).
+    const result = await pool.query(
+      `SELECT s.id, s.name, s.description, s.price, s.duration_min, s.is_active,
+              s.category_id, c.name AS category_name,
+              COALESCE((SELECT array_agg(ss.specialist_id ORDER BY ss.specialist_id)
+                          FROM specialist_services ss
+                         WHERE ss.service_id = s.id), '{}') AS specialist_ids
+         FROM services s
+         JOIN service_categories c ON c.id = s.category_id
+        ORDER BY s.id`
+    );
+    res.json(result.rows);
+  } catch (err) {
+    sendError(res, err, 'Не удалось получить услуги');
+  }
+});
+
+// Справочники для выпадающих списков формы. Отдельный путь, чтобы не пересекаться с /services/:id.
+app.get('/api/admin/service-options', async (req, res) => {
+  try {
+    const [categories, specialists] = await Promise.all([
+      pool.query('SELECT id, name FROM service_categories ORDER BY name'),
+      pool.query('SELECT id, full_name, specialization, is_active FROM specialists ORDER BY full_name')
+    ]);
+    res.json({ categories: categories.rows, specialists: specialists.rows });
+  } catch (err) {
+    sendError(res, err, 'Не удалось получить справочники');
+  }
+});
+
+app.post('/api/admin/services', async (req, res) => {
+  try {
+    const d = parseServiceBody(req.body, false);
+
+    const id = await inTransaction(async (client) => {
+      const created = await client.query(
+        `INSERT INTO services (category_id, name, description, duration_min, price, is_active)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id`,
+        [d.category_id, d.name, d.description, d.duration_min, d.price, d.is_active ?? true]
+      );
+      const serviceId = created.rows[0].id;
+      await setServiceSpecialists(client, serviceId, d.specialist_ids ?? []);
+      return serviceId;
+    });
+
+    res.status(201).json({ id });
+  } catch (err) {
+    serviceError(res, err, 'Не удалось создать услугу');
+  }
+});
+
+app.patch('/api/admin/services/:id', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Некорректный id услуги');
+
+    const d = parseServiceBody(req.body, true);
+    if (Object.keys(d).length === 0) throw new HttpError(400, 'Нет данных для изменения');
+
+    await inTransaction(async (client) => {
+      // COALESCE($n, колонка): null значит «поле не меняем».
+      const upd = await client.query(
+        `UPDATE services
+            SET name         = COALESCE($2, name),
+                description  = COALESCE($3, description),
+                category_id  = COALESCE($4, category_id),
+                price        = COALESCE($5, price),
+                duration_min = COALESCE($6, duration_min),
+                is_active    = COALESCE($7, is_active)
+          WHERE id = $1
+          RETURNING id`,
+        [id, d.name ?? null, d.description ?? null, d.category_id ?? null,
+         d.price ?? null, d.duration_min ?? null, d.is_active ?? null]
+      );
+      if (!upd.rowCount) throw new HttpError(404, 'Услуга не найдена');
+      if (d.specialist_ids) await setServiceSpecialists(client, id, d.specialist_ids);
+    });
+
+    res.json({ id });
+  } catch (err) {
+    serviceError(res, err, 'Не удалось сохранить услугу');
+  }
+});
+
+
+// --- Клиенты ---
+app.get('/api/admin/clients', async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT u.id, u.full_name, u.phone, u.email,
+              (SELECT count(*)::int FROM appointments a
+                WHERE a.client_id = u.id AND a.status <> 'cancelled') AS visits,
+              COALESCE((SELECT json_agg(json_build_object('name', p.name, 'species', p.species) ORDER BY p.id)
+                          FROM pets p WHERE p.owner_id = u.id), '[]'::json) AS pets
+         FROM users u
+        WHERE u.role = 'client'
+        ORDER BY u.full_name`
+    );
+    res.json(result.rows);
+  } catch (err) {
+    sendError(res, err, 'Не удалось получить клиентов');
   }
 });
 
