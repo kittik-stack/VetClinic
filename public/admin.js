@@ -20,8 +20,15 @@ const fmtDate = (d) => new Date(d).toLocaleString('ru-RU', { dateStyle: 'medium'
 const fmtPhone = (p) => String(p).replace(/^\+375(\d{2})(\d{3})(\d{2})(\d{2})$/, '+375 ($1) $2-$3-$4');
 const initials = (n) => String(n).split(' ').filter(Boolean).map((w) => w[0]).slice(0, 2).join('').toUpperCase();
 
-let nav = 0;          // номер текущего экрана: устаревший ответ сервера не перетрёт новый раздел
-let apptFilter = '';
+let nav = 0;
+let current = '';                 // какой раздел сейчас открыт
+let schedReq = 0;                 // номер запроса расписания: устаревший ответ не перетрёт новый
+// 'sv-SE' даёт ГГГГ-ММ-ДД по ЛОКАЛЬНОМУ времени. toISOString() считал бы по UTC,
+// и после полуночи вернул бы вчерашнюю дату.
+const ymd = (d) => d.toLocaleDateString('sv-SE');
+let schedDate = ymd(new Date());
+const hm = (d) => new Date(d).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+const shiftDay = (s, n) => { const [y, m, d] = s.split('-').map(Number); return ymd(new Date(y, m - 1, d + n)); }; let apptFilter = '';
 let services = [];
 let clients = [];
 
@@ -55,10 +62,12 @@ function showDenied() {
 const VIEWS = {
   appointments: { title: 'Записи', render: renderAppointments },
   services: { title: 'Управление услугами', render: renderServices },
+  schedule: { title: 'Расписание', render: renderSchedule },
   clients: { title: 'Клиенты', render: renderClients }
 };
 
 function go(name) {
+  current = name;
   $('#title').textContent = VIEWS[name].title;
   $('#add').style.display = name === 'services' ? '' : 'none';
   document.querySelectorAll('[data-view]').forEach((b) => b.classList.toggle('on', b.dataset.view === name));
@@ -113,6 +122,11 @@ async function loadAppointments(t) {
   }
 }
 
+function refreshView() {
+  if (current === 'schedule') loadSchedule(nav);
+  else if (current === 'appointments') loadAppointments(nav);
+}
+
 async function changeStatus(btn, id, to) {
   if (to === 'cancelled' && !confirm('Отменить запись? Время снова станет доступным для записи.')) return;
   btn.disabled = true;                                   // защита от двойного клика
@@ -121,8 +135,162 @@ async function changeStatus(btn, id, to) {
   } catch (err) {
     alert(err.message);                                  // например, 409: статус уже изменил другой админ
   }
-  loadAppointments(nav);                                 // всегда перечитываем: показываем правду сервера
+  refreshView();                                 // всегда перечитываем: показываем правду сервера
 }
+
+/* --- Расписание --- */
+function renderSchedule() {
+  const t = ++nav;
+  $('#view').innerHTML = `
+    <div class="toolbar">
+      <button class="btn btn--line" data-act="day" data-n="-1" aria-label="Предыдущий день">‹</button>
+      <input type="date" id="sched-date" value="${schedDate}" style="width:auto">
+      <button class="btn btn--line" data-act="day" data-n="1" aria-label="Следующий день">›</button>
+      <button class="link" data-act="today">Сегодня</button>
+      <button class="btn" data-act="gen" style="margin-left:auto">Создать расписание</button>
+    </div>
+    <div id="sched-body"><p class="muted">Загрузка…</p></div>`;
+  loadSchedule(t);
+}
+
+async function setSlotBlocked(btn, id, block) {
+  btn.disabled = true;
+  try {
+    await api(`/api/admin/slots/${id}`, 'PATCH', { is_blocked: block });
+  } catch (err) {
+    alert(err.message);                       // например, 409: на слот уже есть запись
+  }
+  loadSchedule(nav);                          // всегда перечитываем: показываем правду сервера
+}
+
+async function openGenerateForm() {
+  let opts;
+  try {
+    opts = await api('/api/admin/service-options');   // тот же справочник врачей, что и в форме услуги
+  } catch (err) {
+    alert(err.message);
+    return;
+  }
+  const doctors = opts.specialists.filter((d) => d.is_active);
+
+  $('#dlg-body').innerHTML = `
+    <h3>Создать расписание</h3>
+    <form class="form" id="gen-form" novalidate>
+      <label>Врач
+        <select name="specialist_id">
+          <option value="">Выберите…</option>
+          ${doctors.map((d) => `<option value="${d.id}">${esc(d.full_name)} — ${esc(d.specialization)}</option>`).join('')}
+        </select>
+      </label>
+      <div class="two">
+        <label>С даты <input type="date" name="date_from" value="${schedDate}"></label>
+        <label>По дату <input type="date" name="date_to" value="${shiftDay(schedDate, 6)}"></label>
+      </div>
+      <div class="two">
+        <label>Начало работы <input type="time" name="time_from" value="09:00"></label>
+        <label>Конец работы <input type="time" name="time_to" value="18:00"></label>
+      </div>
+      <label>Длина слота, мин <input type="number" name="slot_minutes" min="5" max="240" step="5" value="30"></label>
+      <label class="chk"><input type="checkbox" name="weekdays_only" checked> Только будни (пн–пт)</label>
+      <p class="err"></p>
+      <div class="row"><button class="btn">Создать</button><button type="button" class="link" data-close>Отмена</button></div>
+    </form>`;
+  $('#dlg').showModal();
+
+  $('#gen-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target.elements;
+    const err = e.target.querySelector('.err');
+    const btn = e.target.querySelector('.btn');
+    btn.disabled = true;
+    try {
+      const from = f.date_from.value;
+      // Границы и формат проверяет сервер; здесь только собираем данные.
+      const r = await api('/api/admin/slots/generate', 'POST', {
+        specialist_id: f.specialist_id.value,
+        date_from: from,
+        date_to: f.date_to.value,
+        time_from: f.time_from.value,
+        time_to: f.time_to.value,
+        slot_minutes: f.slot_minutes.value,
+        weekdays_only: f.weekdays_only.checked
+      });
+      $('#dlg').close();
+      setSchedDate(from);                      // прыгаем на первый день, чтобы сразу увидеть результат
+      alert(r.created ? `Создано слотов: ${r.created}` : 'Новых слотов нет: все уже существуют');
+    } catch (ex) {
+      err.textContent = ex.message;
+      btn.disabled = false;
+    }
+  });
+}
+
+function setSchedDate(s) {
+  schedDate = s;
+  const input = $('#sched-date');
+  if (input) input.value = s;
+  loadSchedule(nav);
+}
+
+function slotHtml(s) {
+  const time = `${hm(s.starts_at)}–${hm(s.ends_at)}`;
+  if (s.appointment_id) {
+    // actionsHtml берёт a.status и a.appointment_id: строка слота подходит без изменений
+    return `<div class="slot slot--${esc(s.status)}">
+      <div class="slot__top"><b>${time}</b><span class="tag ${esc(s.status)}">${esc(STATUS[s.status] || s.status)}</span></div>
+      <div>${esc(s.client_name)} · ${esc(s.pet_name)}</div>
+      <span class="sub">${esc(s.services || 'без услуг')} · ${esc(fmtPhone(s.client_phone))}</span>
+      ${ACTIONS[s.status]?.length ? actionsHtml(s) : ''}
+    </div>`;
+  }
+  if (s.is_blocked) {
+    return `<div class="slot slot--blocked">
+      <div class="slot__top"><b>${time}</b><span class="tag">Заблокировано</span></div>
+      <div class="row" style="justify-content:flex-end"><button class="link" data-act="block" data-id="${s.slot_id}" data-to="0">Разблокировать</button></div>
+    </div>`;
+  }
+  return `<div class="slot slot--free">
+    <div class="slot__top"><b>${time}</b><span>Свободно</span></div>
+    <div class="row" style="justify-content:flex-end"><button class="link" data-act="block" data-id="${s.slot_id}" data-to="1">Заблокировать</button></div>
+  </div>`;
+}
+
+async function loadSchedule(t) {
+  const req = ++schedReq;
+  try {
+    const slots = await api(`/api/admin/schedule?date=${encodeURIComponent(schedDate)}`);
+    const box = $('#sched-body');
+    if (t !== nav || req !== schedReq || !box) return;     // ушли в другой раздел или есть более новый запрос
+
+    if (!slots.length) {
+      box.innerHTML = '<div class="empty">На этот день расписания нет.</div>';
+      return;
+    }
+
+    const booked = slots.filter((s) => s.appointment_id).length;
+    const free = slots.filter((s) => !s.appointment_id && !s.is_blocked).length;
+
+    const byDoctor = new Map();
+    for (const s of slots) {
+      if (!byDoctor.has(s.specialist_id)) byDoctor.set(s.specialist_id, { name: s.doctor_name, spec: s.specialization, slots: [] });
+      byDoctor.get(s.specialist_id).slots.push(s);
+    }
+
+    box.innerHTML = `
+      <p class="muted summary">Записей: ${booked} · Свободно: ${free} · Всего слотов: ${slots.length}</p>
+      <div class="sched">${[...byDoctor.values()].map((d) => `
+        <section class="sched__col">
+          <h3>${esc(d.name)}<span class="sub">${esc(d.spec)}</span></h3>
+          ${d.slots.map(slotHtml).join('')}
+        </section>`).join('')}
+      </div>`;
+  } catch (err) {
+    const box = $('#sched-body');
+    if (t === nav && req === schedReq && box) box.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+
 
 /* --- Услуги --- */
 let options = { categories: [], specialists: [] };
@@ -289,9 +457,13 @@ document.addEventListener('click', async (e) => {
   const id = Number(t.dataset.id);
   switch (t.dataset.act) {
     case 'status': changeStatus(t, id, t.dataset.to); break;
-case 'edit': { const s = services.find((x) => x.id === id); if (s) openServiceForm(s); break; }    case 'toggle': toggleService(id); break;
+    case 'edit': { const s = services.find((x) => x.id === id); if (s) openServiceForm(s); break; } case 'toggle': toggleService(id); break;
     case 'history': showHistory(id); break;
     case 'site': location.href = '/'; break;
+    case 'day': setSchedDate(shiftDay(schedDate, Number(t.dataset.n))); break;
+    case 'today': setSchedDate(ymd(new Date())); break;
+    case 'block': setSlotBlocked(t, id, t.dataset.to === '1'); break;
+    case 'gen': openGenerateForm(); break;
     case 'logout':
       try { await api('/api/auth/logout', 'POST'); } catch (err) { /* всё равно уходим */ }
       location.href = '/';
@@ -303,6 +475,7 @@ $('#dlg').addEventListener('click', (e) => { if (e.target === $('#dlg')) $('#dlg
 $('#add').addEventListener('click', () => openServiceForm(null));
 
 document.addEventListener('change', (e) => {
+  if (e.target.id === 'sched-date' && e.target.value) setSchedDate(e.target.value);
   if (e.target.id === 'appt-filter') {
     apptFilter = e.target.value;
     loadAppointments(nav);

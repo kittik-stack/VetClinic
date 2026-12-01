@@ -205,7 +205,7 @@ app.get('/api/auth/me', async (req, res) => {
 app.delete('/api/me/pets/:id', requireAuth, async (req, res) => {
   try {
     const petId = Number(req.params.id);
-    if(!Number.isInteger(petId) || petId <= 0){
+    if (!Number.isInteger(petId) || petId <= 0) {
       throw new HttpError(400, 'Некорректный id питомца');
     }
 
@@ -213,20 +213,20 @@ app.delete('/api/me/pets/:id', requireAuth, async (req, res) => {
       `DELETE FROM pets WHERE id = $1 AND owner_id = $2`,
       [petId, req.session.userId]
     );
-    if(result.rowCount === 0){
+    if (result.rowCount === 0) {
       throw new HttpError(404, 'Питомец не найден');
     }
 
     res.json({ message: 'Питомец удалён' });
   } catch (err) {
     if (err instanceof HttpError) {
-  return res.status(err.status).json({ error: err.message });
-}
+      return res.status(err.status).json({ error: err.message });
+    }
     if (err.code === '23503') {
       return res.status(409).json({ error: 'У питомца есть история записей, удалить нельзя' });
-    } else{
-          console.error(err);
-    res.status(500).json({ error: 'Не удалось удалить питомца' });
+    } else {
+      console.error(err);
+      res.status(500).json({ error: 'Не удалось удалить питомца' });
     }
   }
 });
@@ -306,9 +306,9 @@ app.post('/api/me/appointments', requireAuth, async (req, res) => {
     client = await pool.connect();
     await client.query('BEGIN');
 
-await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.session.userId]);
+    await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.session.userId]);
 
- const active = await client.query(
+    const active = await client.query(
       `SELECT count(*)::int AS n
          FROM appointments a
          JOIN slots sl ON sl.id = a.slot_id
@@ -318,7 +318,7 @@ await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.session
       [req.session.userId]
     );
 
-    if(active.rows[0].n >= MAX_ACTIVE_APPOINTMENTS){
+    if (active.rows[0].n >= MAX_ACTIVE_APPOINTMENTS) {
       throw new HttpError(409, 'Достигнут лимит активных записей. Чтобы изменить или отменить, позвоните в клинику');
     }
 
@@ -637,7 +637,7 @@ app.patch('/api/admin/services/:id', async (req, res) => {
           WHERE id = $1
           RETURNING id`,
         [id, d.name ?? null, d.description ?? null, d.category_id ?? null,
-         d.price ?? null, d.duration_min ?? null, d.is_active ?? null]
+          d.price ?? null, d.duration_min ?? null, d.is_active ?? null]
       );
       if (!upd.rowCount) throw new HttpError(404, 'Услуга не найдена');
       if (d.specialist_ids) await setServiceSpecialists(client, id, d.specialist_ids);
@@ -666,6 +666,164 @@ app.get('/api/admin/clients', async (req, res) => {
     res.json(result.rows);
   } catch (err) {
     sendError(res, err, 'Не удалось получить клиентов');
+  }
+});
+
+// --- Расписание дня ---
+const CLINIC_TZ = 'Europe/Minsk';
+
+app.get('/api/admin/schedule', async (req, res) => {
+  try {
+    const date = String(req.query.date ?? '');
+    // Формат ГГГГ-ММ-ДД плюс проверка, что дата существует: 2026-02-31 JS «докрутит» до марта,
+    // строки перестанут совпадать, и мы вернём 400, а не 500 от Postgres.
+    const parsed = new Date(`${date}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(parsed.getTime()) ||
+      parsed.toISOString().slice(0, 10) !== date) {
+      throw new HttpError(400, 'Укажите дату в формате ГГГГ-ММ-ДД');
+    }
+
+    // Врачей не фильтруем по is_active: у отключённого врача на этот день могут быть
+    // живые записи, и админ должен их видеть.
+    const result = await pool.query(
+      `SELECT sl.id AS slot_id, sl.specialist_id,
+              d.full_name AS doctor_name, d.specialization,
+              sl.starts_at, sl.ends_at, sl.is_blocked,
+              a.id AS appointment_id, a.status,
+              u.full_name AS client_name, u.phone AS client_phone,
+              p.name AS pet_name,
+              COALESCE(sv.services, '') AS services
+         FROM slots sl
+         JOIN specialists d ON d.id = sl.specialist_id
+         LEFT JOIN appointments a ON a.slot_id = sl.id AND a.status <> 'cancelled'
+         LEFT JOIN users u ON u.id = a.client_id
+         LEFT JOIN pets p ON p.id = a.pet_id
+         LEFT JOIN LATERAL (
+              SELECT string_agg(s.name, ', ' ORDER BY s.name) AS services
+                FROM appointment_services aps
+                JOIN services s ON s.id = aps.service_id
+               WHERE aps.appointment_id = a.id
+         ) sv ON TRUE
+        WHERE sl.starts_at >= (($1::date)::timestamp AT TIME ZONE '${CLINIC_TZ}')
+          AND sl.starts_at <  ((($1::date + 1))::timestamp AT TIME ZONE '${CLINIC_TZ}')
+        ORDER BY d.full_name, d.id, sl.starts_at`,
+      [date]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    sendError(res, err, 'Не удалось получить расписание');
+  }
+});
+
+// --- Слоты: блокировка и генерация ---
+const isRealDate = (s) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(`${s}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;   // 2026-02-31 → false
+};
+const toMinutes = (s) => {
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(s ?? ''));
+  return m ? Number(m[1]) * 60 + Number(m[2]) : NaN;
+};
+const MAX_GENERATE_DAYS = 31;
+const MAX_GENERATE_SLOTS = 2000;
+
+app.patch('/api/admin/slots/:id', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Некорректный id слота');
+    const block = req.body?.is_blocked;
+    if (typeof block !== 'boolean') throw new HttpError(400, 'is_blocked должен быть true или false');
+
+    await inTransaction(async (client) => {
+      // Шаг 1: блокируем строку слота. Бронирование берёт ту же блокировку,
+      // поэтому две операции над одним слотом идут строго по очереди.
+      const slot = await client.query('SELECT id FROM slots WHERE id = $1 FOR UPDATE', [id]);
+      if (!slot.rowCount) throw new HttpError(404, 'Слот не найден');
+
+      // Шаг 2: проверка отдельным запросом ПОСЛЕ блокировки. Он получит свежий снимок данных
+      // и увидит запись, которую успели закоммитить, пока мы ждали блокировку.
+      if (block) {
+        const busy = await client.query(
+          `SELECT 1 FROM appointments WHERE slot_id = $1 AND status <> 'cancelled'`,
+          [id]
+        );
+        if (busy.rowCount) throw new HttpError(409, 'На этот слот есть активная запись. Сначала отмените её');
+      }
+      await client.query('UPDATE slots SET is_blocked = $2 WHERE id = $1', [id, block]);
+    });
+
+    res.json({ id, is_blocked: block });
+  } catch (err) {
+    sendError(res, err, 'Не удалось изменить слот');
+  }
+});
+
+app.post('/api/admin/slots/generate', async (req, res) => {
+  try {
+    const b = req.body ?? {};
+
+    const specialistId = toNum(b.specialist_id);
+    if (!Number.isInteger(specialistId) || specialistId <= 0) throw new HttpError(400, 'Выберите врача');
+
+    const from = String(b.date_from ?? '');
+    const to = String(b.date_to ?? '');
+    if (!isRealDate(from) || !isRealDate(to)) throw new HttpError(400, 'Укажите даты начала и конца');
+
+    // «Сегодня» по времени клиники. Даты в формате ГГГГ-ММ-ДД сравниваются как обычные строки.
+    const today = new Date().toLocaleDateString('sv-SE', { timeZone: CLINIC_TZ });
+    if (from < today) throw new HttpError(400, 'Нельзя создавать расписание на прошедшие дни');
+
+    const days = (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000 + 1;
+    if (days < 1) throw new HttpError(400, 'Дата окончания раньше даты начала');
+    if (days > MAX_GENERATE_DAYS) throw new HttpError(400, `За один раз не больше ${MAX_GENERATE_DAYS} дней`);
+
+    const startMin = toMinutes(b.time_from);
+    const endMin = toMinutes(b.time_to);
+    if (Number.isNaN(startMin) || Number.isNaN(endMin)) throw new HttpError(400, 'Укажите время работы');
+    if (endMin <= startMin) throw new HttpError(400, 'Конец рабочего дня должен быть позже начала');
+
+    const step = toNum(b.slot_minutes);
+    if (!Number.isInteger(step) || step < 5 || step > 240) {
+      throw new HttpError(400, 'Длина слота: целое число минут от 5 до 240');
+    }
+
+    const perDay = Math.floor((endMin - startMin) / step);
+    if (perDay < 1) throw new HttpError(400, 'Рабочее время короче одного слота');
+    if (perDay * days > MAX_GENERATE_SLOTS) {
+      throw new HttpError(400, `Слишком много слотов за раз (максимум ${MAX_GENERATE_SLOTS}). Сократите период`);
+    }
+    const weekdaysOnly = b.weekdays_only === true;
+
+    const doctor = await pool.query('SELECT is_active FROM specialists WHERE id = $1', [specialistId]);
+    if (!doctor.rowCount) throw new HttpError(404, 'Врач не найден');
+    if (!doctor.rows[0].is_active) throw new HttpError(409, 'Врач отключён');
+
+    // Все дни и все слоты внутри дня строит БД: generate_series(0, n) даёт числа 0..n,
+    // от них считаем сдвиг. Время собирается как «местное» (timestamp без пояса),
+    // а AT TIME ZONE превращает его в момент времени по часам клиники.
+    // ON CONFLICT ... DO NOTHING пропускает уже существующие слоты, поэтому повтор безопасен.
+    const result = await pool.query(
+      `INSERT INTO slots (specialist_id, starts_at, ends_at)
+       SELECT $1::int,
+              t.local_start AT TIME ZONE '${CLINIC_TZ}',
+              (t.local_start + make_interval(mins => $6::int)) AT TIME ZONE '${CLINIC_TZ}'
+         FROM (
+              SELECT ($2::date + d.n) AS day,
+                     ($2::date + d.n)::timestamp
+                       + make_interval(mins => $5::int + k.i * $6::int) AS local_start
+                FROM generate_series(0, $3::date - $2::date) AS d(n)
+               CROSS JOIN generate_series(0, $4::int - 1) AS k(i)
+         ) t
+        WHERE NOT $7::boolean OR EXTRACT(ISODOW FROM t.day) < 6
+       ON CONFLICT (specialist_id, starts_at) DO NOTHING
+       RETURNING id`,
+      [specialistId, from, to, perDay, startMin, step, weekdaysOnly]
+    );
+
+    res.status(201).json({ created: result.rowCount });
+  } catch (err) {
+    sendError(res, err, 'Не удалось создать расписание');
   }
 });
 

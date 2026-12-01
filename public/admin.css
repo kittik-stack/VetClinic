@@ -103,3 +103,16 @@ dialog h3 { font-size: 20px; margin-bottom: var(--sp-2); }
   .main { padding: var(--sp-3) 16px 48px; }
   .two { grid-template-columns: 1fr; }
 }
+
+/* Расписание дня */
+.sched { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--sp-2); align-items: start; }
+.sched__col { display: grid; gap: 8px; }
+.sched__col h3 { font-size: 17px; color: var(--navy); line-height: 1.25; }
+.slot { display: grid; gap: 4px; padding: 12px 14px; background: var(--white); border: 1px solid var(--line); border-radius: var(--r); font-size: 14px; }
+.slot__top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.slot--free { background: transparent; border-style: dashed; color: var(--muted); }
+.slot--blocked { background: #e3e8f0; color: var(--muted); }
+.slot--pending { border-left: 4px solid var(--muted); }
+.slot--confirmed { border-left: 4px solid var(--blue); }
+.slot--completed { border-left: 4px solid var(--ok); }
+.summary { margin-bottom: var(--sp-2); }
