@@ -116,3 +116,9 @@ dialog h3 { font-size: 20px; margin-bottom: var(--sp-2); }
 .slot--confirmed { border-left: 4px solid var(--blue); }
 .slot--completed { border-left: 4px solid var(--ok); }
 .summary { margin-bottom: var(--sp-2); }
+
+
+.record { margin-top: 6px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r); }
+.record dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 14px; }
+.record dt { color: var(--muted); font-weight: 600; }
+.record dd { white-space: pre-wrap; }

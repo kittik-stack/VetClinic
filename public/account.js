@@ -58,18 +58,45 @@ function showCabinet(user) {
   loadAppointments();
 }
 
+const plural = (n, one, few, many) => {
+  const m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+};
+
+// iso = 'ГГГГ-ММ-ДД'. Считаем полные месяцы, чтобы щенок не получался «0 лет».
+function petAge(iso) {
+  if (!iso) return '';
+  const [y, m, d] = iso.split('-').map(Number);
+  const now = new Date();
+  let months = (now.getFullYear() - y) * 12 + (now.getMonth() - (m - 1));
+  if (now.getDate() < d) months--;
+  if (months < 0) months = 0;
+  if (months < 12) return `${months} мес.`;
+  const years = Math.floor(months / 12);
+  return `${years} ${plural(years, 'год', 'года', 'лет')}`;
+}
+
 async function loadPets() {
   const list = $('#pets-list');
   const petSelect = $('#b-pet');
   try {
     const pets = await request('/api/me/pets');
 
-        list.innerHTML = pets.map((p) => `
+    list.innerHTML = pets.map((p) => {
+      const info = [SPECIES[p.species], p.breed, petAge(p.birth_date)].filter(Boolean).map(esc).join(' · ');
+      return `
       <li class="pet">
         <span class="pet__ava">${esc(p.name.charAt(0).toUpperCase())}</span>
-        <div><b>${esc(p.name)}</b><small>${SPECIES[p.species] || ''}</small></div>
-        <button class="pet__del" type="button" data-del="${p.id}">Удалить</button> 
-      </li>`).join('') || '<li class="empty">Питомцев пока нет. Добавьте первого.</li>';
+        <div>
+          <b>${esc(p.name)}</b>
+          <small>${info}</small>
+          ${p.notes ? `<small class="pet__notes">${esc(p.notes)}</small>` : ''}
+        </div>
+        <button class="pet__del" type="button" data-del="${p.id}">Удалить</button>
+      </li>`;
+    }).join('') || '<li class="empty">Питомцев пока нет. Добавьте первого.</li>';
 
     petSelect.innerHTML = pets.length
       ? pets.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')
@@ -159,6 +186,10 @@ async function loadAppointments() {
         </div>
         <p class="visit__meta">${esc(a.pet_name)} · ${esc(a.services || 'без услуг')}</p>
         <p class="visit__meta">${esc(a.doctor_name)} · <span class="visit__price">${fmtPrice(a.total)}</span></p>
+                <p class="visit__meta">${esc(a.doctor_name)} · <span class="visit__price">${fmtPrice(a.total)}</span></p>
+        ${a.status === 'completed' ? `
+          <button class="visit__link" type="button" data-record="${a.appointment_id}">Медкарта</button>
+          <div class="record" id="rec-${a.appointment_id}" hidden></div>` : ''}
       </article>`).join('') || '<p class="empty">Записей пока нет.</p>';
   } catch (err) {
     box.innerHTML = `<p class="empty">${esc(err.message)}</p>`;
@@ -231,5 +262,38 @@ async function init() {
     $('#guest').hidden = false;
   }
 }
+
+const recordHtml = (r) => `
+  <dl>
+    <dt>Жалобы</dt><dd>${esc(r.complaint)}</dd>
+    <dt>Диагноз</dt><dd>${esc(r.diagnosis)}</dd>
+    <dt>Лечение</dt><dd>${esc(r.treatment)}</dd>
+    <dt>Вес</dt><dd>${esc(Number(r.weight))} кг</dd>
+  </dl>`;
+
+async function toggleRecord(btn) {
+  const id = btn.dataset.record;
+  const box = document.getElementById(`rec-${id}`);
+  if (!box) return;
+  if (!box.hidden) { box.hidden = true; return; }
+  if (!box.dataset.loaded) {
+    btn.disabled = true;
+    try {
+      box.innerHTML = recordHtml(await request(`/api/me/appointments/${id}/record`));
+      box.dataset.loaded = '1';
+    } catch (err) {
+      box.innerHTML = `<p class="msg">${esc(err.message)}</p>`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  box.hidden = false;
+}
+
+// Делегирование: список перерисовывается через innerHTML, поэтому слушаем контейнер, а не кнопки.
+$('#appointments-list').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-record]');
+  if (btn) toggleRecord(btn);
+});
 
 init();

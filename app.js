@@ -231,38 +231,66 @@ app.delete('/api/me/pets/:id', requireAuth, async (req, res) => {
   }
 });
 
+// isRealDate и CLINIC_TZ объявлены ниже по файлу: это нормально, функция вызывается уже при запросе.
+function parsePetBody(body) {
+  const b = body ?? {};
+
+  const name = String(b.name ?? '').trim();
+  if (!name) throw new HttpError(400, 'Укажите кличку питомца');
+  if (name.length > 50) throw new HttpError(400, 'Кличка: не больше 50 символов');
+  if (!SPECIES.includes(b.species)) throw new HttpError(400, 'Выберите вид питомца');
+
+  const breed = String(b.breed ?? '').trim();
+  if (breed.length > 100) throw new HttpError(400, 'Порода: не больше 100 символов');
+
+  const notes = String(b.notes ?? '').trim();
+  if (notes.length > 1000) throw new HttpError(400, 'Заметки: не больше 1000 символов');
+
+  let birthDate = null;
+  const raw = String(b.birth_date ?? '').trim();
+  if (raw) {
+    if (!isRealDate(raw)) throw new HttpError(400, 'Дата рождения: формат ГГГГ-ММ-ДД');
+    // Строки ГГГГ-ММ-ДД сравниваются как обычный текст, как в генераторе слотов.
+    const today = new Date().toLocaleDateString('sv-SE', { timeZone: CLINIC_TZ });
+    if (raw > today) throw new HttpError(400, 'Дата рождения не может быть в будущем');
+    if (raw < '1990-01-01') throw new HttpError(400, 'Проверьте дату рождения');
+    birthDate = raw;
+  }
+
+  // '' → null: «не указано» хранится как NULL, а не как пустая строка.
+  return { name, species: b.species, breed: breed || null, birthDate, notes: notes || null };
+}
+
 app.get('/api/me/pets', requireAuth, async (req, res) => {
   try {
     const result = await pool.query(
-      'SELECT id, name, species FROM pets WHERE owner_id = $1 ORDER BY id',
+      `SELECT id, name, species, breed,
+              to_char(birth_date, 'YYYY-MM-DD') AS birth_date,   -- строкой, без сюрпризов с часовыми поясами
+              notes
+         FROM pets
+        WHERE owner_id = $1
+        ORDER BY id`,
       [req.session.userId]
     );
     res.json(result.rows);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Ошибка при получении питомцев' });
+    sendError(res, err, 'Ошибка при получении питомцев');
   }
 });
 
 app.post('/api/me/pets', requireAuth, async (req, res) => {
   try {
-    const name = String(req.body.name || '').trim();
-    const { species } = req.body;
-
-    if (!name || !SPECIES.includes(species)) {
-      return res.status(400).json({ error: 'Укажите кличку и вид питомца' });
-    }
-
+    const p = parsePetBody(req.body);
     const result = await pool.query(
-      `INSERT INTO pets (owner_id, name, species)
-       VALUES ($1, $2, $3)
-       RETURNING id, name, species`,
-      [req.session.userId, name, species]
+      `INSERT INTO pets (owner_id, name, species, breed, birth_date, notes)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id, name, species, breed,
+                 to_char(birth_date, 'YYYY-MM-DD') AS birth_date, notes`,
+      [req.session.userId, p.name, p.species, p.breed, p.birthDate, p.notes]
     );
     res.status(201).json(result.rows[0]);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Ошибка при добавлении питомца' });
+    sendError(res, err, 'Ошибка при добавлении питомца');
   }
 });
 
@@ -460,6 +488,7 @@ app.patch('/api/admin/appointments/:id/status', async (req, res) => {
 
     if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Некорректный id записи');
     if (!Object.hasOwn(FROM_STATUSES, status)) throw new HttpError(400, 'Недопустимый статус');
+if (status === 'completed') throw new HttpError(400, 'Чтобы провести приём, заполните медкарту');
 
     const result = await pool.query(
       `UPDATE appointments
@@ -649,6 +678,108 @@ app.patch('/api/admin/services/:id', async (req, res) => {
   }
 });
 
+// --- Медицинская карта ---
+const RECORD_TEXT_MAX = 2000;
+
+function parseRecordBody(body) {
+  const b = body ?? {};
+  const text = (key, label) => {
+    const v = String(b[key] ?? '').trim();
+    if (!v) throw new HttpError(400, `Заполните поле «${label}»`);
+    if (v.length > RECORD_TEXT_MAX) throw new HttpError(400, `«${label}»: не больше ${RECORD_TEXT_MAX} символов`);
+    return v;
+  };
+  const complaint = text('complaint', 'Жалобы');
+  const diagnosis = text('diagnosis', 'Диагноз');
+  const treatment = text('treatment', 'Лечение');
+
+  const weight = toNum(b.weight);
+  if (!Number.isFinite(weight) || weight <= 0 || weight > 500) {
+    throw new HttpError(400, 'Вес: число больше 0 и не больше 500 кг');
+  }
+  return { complaint, diagnosis, treatment, weight };
+}
+
+app.post('/api/admin/appointments/:id/complete', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Некорректный id записи');
+
+    // Валидируем ДО транзакции: незачем занимать соединение и держать блокировку из-за кривой формы.
+    const rec = parseRecordBody(req.body);
+
+    await inTransaction(async (client) => {
+      // Тот же атомарный UPDATE, что и в PATCH: при двойном клике второй запрос дождётся
+      // первого, увидит status = 'completed' и получит 0 строк, а значит 409, а не дубль карты.
+      const upd = await client.query(
+        `UPDATE appointments
+            SET status = 'completed'
+          WHERE id = $1 AND status = ANY($2)
+          RETURNING id`,
+        [id, FROM_STATUSES.completed]
+      );
+      if (!upd.rowCount) {
+        const cur = await client.query('SELECT status FROM appointments WHERE id = $1', [id]);
+        if (!cur.rowCount) throw new HttpError(404, 'Запись не найдена');
+        const from = STATUS_RU[cur.rows[0].status] || cur.rows[0].status;
+        throw new HttpError(409, `Нельзя провести запись в статусе «${from}»`);
+      }
+
+      // Если этот INSERT упадёт, ROLLBACK откатит и UPDATE выше.
+      await client.query(
+        `INSERT INTO medical_records (appointment_id, complaint, diagnosis, treatment, weight)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [id, rec.complaint, rec.diagnosis, rec.treatment, rec.weight]
+      );
+    });
+
+    res.status(201).json({ appointment_id: id, status: 'completed' });
+  } catch (err) {
+    if (err.code === '23505') {   // PK (appointment_id): карта уже есть
+      return res.status(409).json({ error: 'Медкарта для этой записи уже существует' });
+    }
+    sendError(res, err, 'Не удалось провести приём');
+  }
+});
+
+// clientId = null: админ видит любую карту. Число: клиент видит только карту своей записи.
+// Тот же приём COALESCE, что и в GET /api/admin/appointments.
+async function findRecord(appointmentId, clientId = null) {
+  const result = await pool.query(
+    `SELECT mr.complaint, mr.diagnosis, mr.treatment, mr.weight, mr.created_at
+       FROM medical_records mr
+       JOIN appointments a ON a.id = mr.appointment_id
+      WHERE mr.appointment_id = $1
+        AND a.client_id = COALESCE($2, a.client_id)`,
+    [appointmentId, clientId]
+  );
+  return result.rows[0] ?? null;
+}
+
+app.get('/api/admin/appointments/:id/record', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Некорректный id записи');
+    const record = await findRecord(id);
+    if (!record) throw new HttpError(404, 'Медкарта не найдена');
+    res.json(record);
+  } catch (err) {
+    sendError(res, err, 'Не удалось получить медкарту');
+  }
+});
+
+app.get('/api/me/appointments/:id/record', requireAuth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Некорректный id записи');
+    // Чужая запись и несуществующая дают одинаковый 404: не подсказываем, что id занят.
+    const record = await findRecord(id, req.session.userId);
+    if (!record) throw new HttpError(404, 'Медкарта не найдена');
+    res.json(record);
+  } catch (err) {
+    sendError(res, err, 'Не удалось получить медкарту');
+  }
+});
 
 // --- Клиенты ---
 app.get('/api/admin/clients', async (req, res) => {

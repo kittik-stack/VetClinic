@@ -100,6 +100,18 @@
                 <option value="other">Другое</option>
               </select>
             </div>
+            <div class="field">
+  <label for="pet-breed">Порода <small class="hint">необязательно</small></label>
+  <input id="pet-breed" name="breed" type="text" placeholder="Корги">
+</div>
+<div class="field">
+  <label for="pet-birth">Дата рождения <small class="hint">необязательно</small></label>
+  <input id="pet-birth" name="birth_date" type="date">
+</div>
+<div class="field">
+  <label for="pet-notes">Заметки <small class="hint">необязательно</small></label>
+  <textarea id="pet-notes" name="notes" rows="2" placeholder="Особенности характера, аллергии"></textarea>
+</div>
             <p class="msg" role="alert"></p>
             <button class="btn btn--primary btn--lg btn--block" type="submit">Добавить питомца</button>
           </form>

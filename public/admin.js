@@ -138,6 +138,69 @@ async function changeStatus(btn, id, to) {
   refreshView();                                 // всегда перечитываем: показываем правду сервера
 }
 
+/* --- Медкарта --- */
+const recordHtml = (r) => `
+  <dl>
+    <dt>Жалобы</dt><dd>${esc(r.complaint)}</dd>
+    <dt>Диагноз</dt><dd>${esc(r.diagnosis)}</dd>
+    <dt>Лечение</dt><dd>${esc(r.treatment)}</dd>
+    <dt>Вес</dt><dd>${esc(Number(r.weight))} кг</dd>
+  </dl>`;
+
+function openRecordForm(id) {
+  $('#dlg-body').innerHTML = `
+    <h3>Медкарта приёма</h3>
+    <form class="form" id="rec-form" novalidate>
+      <label>Жалобы <textarea name="complaint" rows="2"></textarea></label>
+      <label>Диагноз <textarea name="diagnosis" rows="2"></textarea></label>
+      <label>Лечение <textarea name="treatment" rows="3"></textarea></label>
+      <label>Вес, кг <input name="weight" type="number" min="0.1" step="0.1"></label>
+      <p class="err"></p>
+      <div class="row"><button class="btn">Провести приём</button><button type="button" class="link" data-close>Отмена</button></div>
+    </form>`;
+  $('#dlg').showModal();
+
+  $('#rec-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const f = e.target.elements;
+    const err = e.target.querySelector('.err');
+    const btn = e.target.querySelector('.btn');
+    btn.disabled = true;                                  // защита от двойного клика
+    try {
+      // Правила проверяет сервер; здесь только собираем данные.
+      await api(`/api/admin/appointments/${id}/complete`, 'POST', {
+        complaint: f.complaint.value,
+        diagnosis: f.diagnosis.value,
+        treatment: f.treatment.value,
+        weight: f.weight.value
+      });
+      $('#dlg').close();
+      refreshView();                                      // перечитываем: статус уже completed
+    } catch (ex) {
+      err.textContent = ex.message;
+      btn.disabled = false;
+    }
+  });
+}
+
+async function toggleRecord(btn, id) {
+  const box = $(`#rec-${id}`);
+  if (!box) return;
+  if (!box.hidden) { box.hidden = true; return; }
+  if (!box.dataset.loaded) {                              // грузим один раз, потом из DOM
+    btn.disabled = true;
+    try {
+      box.innerHTML = recordHtml(await api(`/api/admin/appointments/${id}/record`));
+      box.dataset.loaded = '1';
+    } catch (err) {
+      box.innerHTML = `<p class="err">${esc(err.message)}</p>`;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  box.hidden = false;
+}
+
 /* --- Расписание --- */
 function renderSchedule() {
   const t = ++nav;
@@ -439,6 +502,10 @@ async function showHistory(id) {
           <div class="visit__top"><span>${fmtDate(a.starts_at)}</span><span class="tag ${esc(a.status)}">${esc(STATUS[a.status] || a.status)}</span></div>
           <span>${esc(a.pet_name)} · ${esc(a.services || '—')}</span>
           <span class="muted">${esc(a.doctor_name)} · ${money(a.total)}</span>
+                    <span class="muted">${esc(a.doctor_name)} · ${money(a.total)}</span>
+          ${a.status === 'completed' ? `
+            <div><button class="link" data-act="record" data-id="${a.appointment_id}">Медкарта</button></div>
+            <div class="record" id="rec-${a.appointment_id}" hidden></div>` : ''}
         </div>`).join('') || '<p class="muted">Посещений пока не было.</p>'}
       <div class="row" style="margin-top:16px"><button class="btn btn--line" data-close>Закрыть</button></div>`;
   } catch (err) {
@@ -456,7 +523,11 @@ document.addEventListener('click', async (e) => {
 
   const id = Number(t.dataset.id);
   switch (t.dataset.act) {
-    case 'status': changeStatus(t, id, t.dataset.to); break;
+        case 'status':
+      if (t.dataset.to === 'completed') openRecordForm(id);   // «Провести» теперь открывает форму
+      else changeStatus(t, id, t.dataset.to);
+      break;
+    case 'record': toggleRecord(t, id); break;
     case 'edit': { const s = services.find((x) => x.id === id); if (s) openServiceForm(s); break; } case 'toggle': toggleService(id); break;
     case 'history': showHistory(id); break;
     case 'site': location.href = '/'; break;
