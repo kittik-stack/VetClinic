@@ -1,6 +1,5 @@
 [hidden] { display: none !important; }
 
-
 .account { padding-top: var(--sp-4); padding-bottom: var(--sp-5); }
 .stack { display: grid; gap: var(--sp-2); }
 
@@ -94,20 +93,16 @@
 .panel--wide { grid-column: 1 / -1; }
 .msg.is-ok { color: var(--c-success); }
 
-
 .pet__del { margin-left: auto; padding: 6px 14px; border: 1px solid var(--c-border); border-radius: var(--r-pill); background: transparent; color: var(--c-error); font: 600 13px 'Inter', sans-serif; cursor: pointer; }
 .pet__del:hover { border-color: var(--c-error); }
 .pet__del:disabled { opacity: .5; cursor: default; }
-
-.lbl { display: block; margin-bottom: 4px; font-size: 13px; font-weight: 600; }
-.checks { display: grid; gap: 6px; max-height: 150px; overflow-y: auto; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--white); }
 
 .visit__link { justify-self: start; padding: 0; border: 0; background: none; color: var(--c-primary); font: 600 14px 'Inter', sans-serif; cursor: pointer; }
 .visit__link:hover { text-decoration: underline; }
 .record { margin-top: 8px; padding: 14px 16px; background: var(--c-bg); border-radius: var(--r-sm); }
 .record dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; font-size: 14px; }
 .record dt { color: var(--c-muted); font-weight: 600; }
-.record dd { white-space: pre-wrap; }   /* сохраняем переносы строк из textarea */
+.record dd { white-space: pre-wrap; }
 
 .field textarea {
   width: 100%; padding: 16px 18px; font: 400 16px 'Inter', sans-serif;
@@ -117,3 +112,7 @@
 }
 .field textarea:focus { border-color: var(--c-primary); }
 .pet__notes { display: block; margin-top: 2px; }
+
+.visit__cancel { justify-self: start; padding: 6px 14px; border: 1px solid var(--c-border); border-radius: var(--r-pill); background: transparent; color: var(--c-error); font: 600 13px 'Inter', sans-serif; cursor: pointer; }
+.visit__cancel:hover { border-color: var(--c-error); }
+.visit__cancel:disabled { opacity: .5; cursor: default; }

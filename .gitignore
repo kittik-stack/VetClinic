@@ -6,8 +6,8 @@ x64/
 ProjectHelloWorld/
 *.env
 .env.*
+!.env.example
 node_modules/
-package-lock.json
 *.sql
 !schema.sql
 !migrations/*.sql

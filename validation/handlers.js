@@ -1,5 +1,3 @@
-//конкретные хендлеры
-
 const Handler = require('./handler');
 const { HttpError } = require('../errors');
 
@@ -11,7 +9,7 @@ class RequiredFieldsHandler extends Handler {
 
     async handle(data) {
         for (const field of this.fields) {
-            if (!String(data[field] ?? '').trim()) {
+            if (!String(data?.[field] ?? '').trim()) {
                 throw new HttpError(400, 'Все поля обязательны для заполнения');
             }
         }

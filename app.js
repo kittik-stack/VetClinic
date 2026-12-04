@@ -23,7 +23,6 @@ const FROM_STATUSES = {
   cancelled: ['pending', 'confirmed']
 };
 
-
 if (!process.env.SECRET) {
   throw new Error('SECRET не задан в .env');
 }
@@ -50,11 +49,11 @@ function requireAuth(req, res, next) {
 async function requireAdmin(req, res, next) {
   try {
     if (!req.session.userId) {
-      return res.status(401).json({ error: 'Необходимо войти в систему' });   // не вошёл
+      return res.status(401).json({ error: 'Необходимо войти в систему' });
     }
     const result = await pool.query('SELECT role FROM users WHERE id = $1', [req.session.userId]);
     if (result.rows[0]?.role !== 'admin') {
-      return res.status(403).json({ error: 'Недостаточно прав' });             // вошёл, но не админ
+      return res.status(403).json({ error: 'Недостаточно прав' });
     }
     next();
   } catch (err) {
@@ -95,10 +94,12 @@ function startSession(req, userId) {
 app.get('/api/services', async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT id, name, price, description, duration_min
-         FROM services
-        WHERE is_active = TRUE
-        ORDER BY id`
+      `SELECT s.id, s.name, s.price, s.description, s.duration_min,
+              c.name AS category_name
+         FROM services s
+         JOIN service_categories c ON c.id = s.category_id
+        WHERE s.is_active = TRUE
+        ORDER BY c.name, s.id`
     );
     res.json(result.rows);
   } catch (err) {
@@ -110,7 +111,7 @@ app.get('/api/services', async (req, res) => {
 app.get('/api/specialists', async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT id, full_name, specialization, photo_url
+      `SELECT id, full_name, specialization, qualification, photo_url
          FROM specialists
         WHERE is_active = TRUE
         ORDER BY id`
@@ -231,7 +232,6 @@ app.delete('/api/me/pets/:id', requireAuth, async (req, res) => {
   }
 });
 
-// isRealDate и CLINIC_TZ объявлены ниже по файлу: это нормально, функция вызывается уже при запросе.
 function parsePetBody(body) {
   const b = body ?? {};
 
@@ -250,14 +250,12 @@ function parsePetBody(body) {
   const raw = String(b.birth_date ?? '').trim();
   if (raw) {
     if (!isRealDate(raw)) throw new HttpError(400, 'Дата рождения: формат ГГГГ-ММ-ДД');
-    // Строки ГГГГ-ММ-ДД сравниваются как обычный текст, как в генераторе слотов.
     const today = new Date().toLocaleDateString('sv-SE', { timeZone: CLINIC_TZ });
     if (raw > today) throw new HttpError(400, 'Дата рождения не может быть в будущем');
     if (raw < '1990-01-01') throw new HttpError(400, 'Проверьте дату рождения');
     birthDate = raw;
   }
 
-  // '' → null: «не указано» хранится как NULL, а не как пустая строка.
   return { name, species: b.species, breed: breed || null, birthDate, notes: notes || null };
 }
 
@@ -265,7 +263,7 @@ app.get('/api/me/pets', requireAuth, async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT id, name, species, breed,
-              to_char(birth_date, 'YYYY-MM-DD') AS birth_date,   -- строкой, без сюрпризов с часовыми поясами
+              to_char(birth_date, 'YYYY-MM-DD') AS birth_date,
               notes
          FROM pets
         WHERE owner_id = $1
@@ -323,19 +321,35 @@ app.get('/api/me/appointments', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/me/appointments', requireAuth, async (req, res) => {
-  const { pet_id, slot_id, service_id } = req.body;
-  if (!pet_id || !slot_id || !service_id) {
-    return res.status(400).json({ error: 'Укажите питомца, время и услугу' });
-  }
+function parseIds(body, keys, message) {
+  const b = body ?? {};
+  const ids = keys.map((k) => toNum(b[k]));
+  if (!ids.every((n) => Number.isInteger(n) && n > 0)) throw new HttpError(400, message);
+  return ids;
+}
 
-  let client;
-  try {
-    client = await pool.connect();
-    await client.query('BEGIN');
+async function lockFreeSlot(client, slotId) {
+  const slot = await client.query(
+    `SELECT sl.id, sl.specialist_id
+       FROM slots sl
+       JOIN specialists d ON d.id = sl.specialist_id AND d.is_active
+      WHERE sl.id = $1
+        AND NOT sl.is_blocked
+        AND sl.starts_at > now()
+        AND NOT EXISTS (SELECT 1 FROM appointments a
+                         WHERE a.slot_id = sl.id AND a.status <> 'cancelled')
+        FOR UPDATE OF sl`,
+    [slotId]
+  );
+  if (!slot.rowCount) throw new HttpError(409, 'Это время уже занято или недоступно');
+  return slot.rows[0];
+}
 
-    await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.session.userId]);
+async function bookAppointment(client, { clientId, petId, serviceId, slotId, status, enforceLimit }) {
+  const owner = await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [clientId]);
+  if (!owner.rowCount) throw new HttpError(404, 'Клиент не найден');
 
+  if (enforceLimit) {
     const active = await client.query(
       `SELECT count(*)::int AS n
          FROM appointments a
@@ -343,69 +357,95 @@ app.post('/api/me/appointments', requireAuth, async (req, res) => {
         WHERE a.client_id = $1
           AND a.status IN ('pending', 'confirmed')
           AND sl.starts_at > now()`,
-      [req.session.userId]
+      [clientId]
     );
-
     if (active.rows[0].n >= MAX_ACTIVE_APPOINTMENTS) {
-      throw new HttpError(409, 'Достигнут лимит активных записей. Чтобы изменить или отменить, позвоните в клинику');
+      throw new HttpError(409, 'Достигнут лимит активных записей. Отмените одну из них в личном кабинете или позвоните в клинику');
     }
+  }
 
-    const pet = await client.query(
-      'SELECT 1 FROM pets WHERE id = $1 AND owner_id = $2',
-      [pet_id, req.session.userId]
+  const pet = await client.query('SELECT 1 FROM pets WHERE id = $1 AND owner_id = $2', [petId, clientId]);
+  if (!pet.rowCount) throw new HttpError(400, 'Питомец не найден');
+
+  const slot = await lockFreeSlot(client, slotId);
+
+  const service = await client.query(
+    `SELECT s.price
+       FROM services s
+       JOIN specialist_services ss ON ss.service_id = s.id
+      WHERE s.id = $1 AND s.is_active AND ss.specialist_id = $2`,
+    [serviceId, slot.specialist_id]
+  );
+  if (!service.rowCount) throw new HttpError(400, 'Этот врач не оказывает выбранную услугу');
+
+  const appointment = await client.query(
+    `INSERT INTO appointments (client_id, pet_id, slot_id, status)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id`,
+    [clientId, petId, slotId, status]
+  );
+  const appointmentId = appointment.rows[0].id;
+
+  await client.query(
+    `INSERT INTO appointment_services (appointment_id, service_id, price_at_booking)
+     VALUES ($1, $2, $3)`,
+    [appointmentId, serviceId, service.rows[0].price]
+  );
+  return appointmentId;
+}
+
+function bookingError(res, err, fallback) {
+  if (err.code === '23505') return res.status(409).json({ error: 'Это время уже занято' });
+  sendError(res, err, fallback);
+}
+
+app.post('/api/me/appointments', requireAuth, async (req, res) => {
+  try {
+    const [petId, serviceId, slotId] = parseIds(
+      req.body, ['pet_id', 'service_id', 'slot_id'], 'Укажите питомца, время и услугу'
     );
-    if (!pet.rowCount) throw new HttpError(400, 'Питомец не найден');
-
-    const slot = await client.query(
-      `SELECT sl.id, sl.specialist_id
-         FROM slots sl
-        WHERE sl.id = $1
-          AND NOT sl.is_blocked
-          AND sl.starts_at > now()
-          AND NOT EXISTS (SELECT 1 FROM appointments a
-                           WHERE a.slot_id = sl.id AND a.status <> 'cancelled')
-          FOR UPDATE`,
-      [slot_id]
-    );
-    if (!slot.rowCount) throw new HttpError(409, 'Это время уже занято или недоступно');
-
-    const service = await client.query(
-      `SELECT s.price
-         FROM services s
-         JOIN specialist_services ss ON ss.service_id = s.id
-        WHERE s.id = $1 AND s.is_active AND ss.specialist_id = $2`,
-      [service_id, slot.rows[0].specialist_id]
-    );
-    if (!service.rowCount) throw new HttpError(400, 'Этот врач не оказывает выбранную услугу');
-
-    const appointment = await client.query(
-      `INSERT INTO appointments (client_id, pet_id, slot_id, status)
-       VALUES ($1, $2, $3, 'pending')
-       RETURNING id`,
-      [req.session.userId, pet_id, slot_id]
-    );
-    const appointmentId = appointment.rows[0].id;
-
-    await client.query(
-      `INSERT INTO appointment_services (appointment_id, service_id, price_at_booking)
-       VALUES ($1, $2, $3)`,
-      [appointmentId, service_id, service.rows[0].price]
-    );
-
-    await client.query('COMMIT');
+    const appointmentId = await inTransaction((client) => bookAppointment(client, {
+      clientId: req.session.userId, petId, serviceId, slotId, status: 'pending', enforceLimit: true
+    }));
     res.status(201).json({ message: 'Вы успешно записаны', appointment_id: appointmentId });
   } catch (err) {
-    if (client) await client.query('ROLLBACK').catch(() => { });
-    if (err instanceof HttpError) {
-      return res.status(err.status).json({ error: err.message });
+    bookingError(res, err, 'Не удалось записаться');
+  }
+});
+
+app.post('/api/me/appointments/:id/cancel', requireAuth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Некорректный id записи');
+
+    const result = await pool.query(
+      `UPDATE appointments a
+          SET status = 'cancelled'
+         FROM slots sl
+        WHERE a.id = $1
+          AND a.client_id = $2
+          AND a.status = ANY($3)
+          AND sl.id = a.slot_id
+          AND sl.starts_at > now()
+        RETURNING a.id AS appointment_id, a.status`,
+      [id, req.session.userId, FROM_STATUSES.cancelled]
+    );
+    if (!result.rowCount) {
+      const current = await pool.query(
+        `SELECT a.status, sl.starts_at > now() AS upcoming
+           FROM appointments a
+           JOIN slots sl ON sl.id = a.slot_id
+          WHERE a.id = $1 AND a.client_id = $2`,
+        [id, req.session.userId]
+      );
+      if (!current.rowCount) throw new HttpError(404, 'Запись не найдена');
+      if (!current.rows[0].upcoming) throw new HttpError(409, 'Нельзя отменить прошедшую запись');
+      const from = STATUS_RU[current.rows[0].status] || current.rows[0].status;
+      throw new HttpError(409, `Нельзя отменить запись в статусе «${from}»`);
     }
-    if (err.code === '23505') {
-      return res.status(409).json({ error: 'Это время уже занято' });
-    }
-    console.error(err);
-    res.status(500).json({ error: 'Не удалось записаться' });
-  } finally {
-    if (client) client.release();
+    res.json(result.rows[0]);
+  } catch (err) {
+    sendError(res, err, 'Не удалось отменить запись');
   }
 });
 
@@ -421,7 +461,7 @@ app.get('/api/slots', async (req, res) => {
       `SELECT v.slot_id, v.specialist_id, v.doctor, v.starts_at, v.ends_at
          FROM v_free_slots v
          JOIN specialist_services ss ON ss.specialist_id = v.specialist_id
-        WHERE ss.service_id = $1                              
+        WHERE ss.service_id = $1
         ORDER BY v.starts_at`,
       [serviceId]
     );
@@ -442,7 +482,7 @@ app.get('/api/admin/appointments', async (req, res) => {
       throw new HttpError(400, 'Недопустимый статус');
     }
 
-    let clientId = null;                                // нужен для истории клиента
+    let clientId = null;
     if (req.query.client_id !== undefined) {
       clientId = Number(req.query.client_id);
       if (!Number.isInteger(clientId) || clientId <= 0) {
@@ -509,13 +549,85 @@ if (status === 'completed') throw new HttpError(400, 'Чтобы провест�
   }
 });
 
+app.post('/api/admin/appointments', async (req, res) => {
+  try {
+    const [clientId, petId, serviceId, slotId] = parseIds(
+      req.body, ['client_id', 'pet_id', 'service_id', 'slot_id'], 'Укажите клиента, питомца, услугу и время'
+    );
+    const appointmentId = await inTransaction((client) => bookAppointment(client, {
+      clientId, petId, serviceId, slotId, status: 'confirmed', enforceLimit: false
+    }));
+    res.status(201).json({ message: 'Клиент записан', appointment_id: appointmentId });
+  } catch (err) {
+    bookingError(res, err, 'Не удалось записать клиента');
+  }
+});
 
+app.get('/api/admin/appointments/:id/slots', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Некорректный id записи');
 
-// --- Услуги ---
+    const exists = await pool.query('SELECT 1 FROM appointments WHERE id = $1', [id]);
+    if (!exists.rowCount) throw new HttpError(404, 'Запись не найдена');
+
+    const result = await pool.query(
+      `SELECT v.slot_id, v.doctor, v.starts_at, v.ends_at
+         FROM v_free_slots v
+        WHERE NOT EXISTS (
+                SELECT 1
+                  FROM appointment_services aps
+                 WHERE aps.appointment_id = $1
+                   AND NOT EXISTS (SELECT 1 FROM specialist_services ss
+                                    WHERE ss.specialist_id = v.specialist_id
+                                      AND ss.service_id = aps.service_id))
+        ORDER BY v.starts_at`,
+      [id]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    sendError(res, err, 'Не удалось получить свободное время');
+  }
+});
+
+app.patch('/api/admin/appointments/:id/slot', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Некорректный id записи');
+    const [slotId] = parseIds(req.body, ['slot_id'], 'Выберите новое время');
+
+    await inTransaction(async (client) => {
+      const appt = await client.query('SELECT status, slot_id FROM appointments WHERE id = $1 FOR UPDATE', [id]);
+      if (!appt.rowCount) throw new HttpError(404, 'Запись не найдена');
+      const { status, slot_id: currentSlot } = appt.rows[0];
+      if (!FROM_STATUSES.cancelled.includes(status)) {
+        throw new HttpError(409, `Нельзя перенести запись в статусе «${STATUS_RU[status] || status}»`);
+      }
+      if (currentSlot === slotId) throw new HttpError(400, 'Запись уже назначена на это время');
+
+      const slot = await lockFreeSlot(client, slotId);
+
+      const unsupported = await client.query(
+        `SELECT 1
+           FROM appointment_services aps
+          WHERE aps.appointment_id = $1
+            AND NOT EXISTS (SELECT 1 FROM specialist_services ss
+                             WHERE ss.specialist_id = $2 AND ss.service_id = aps.service_id)`,
+        [id, slot.specialist_id]
+      );
+      if (unsupported.rowCount) throw new HttpError(409, 'Этот врач не оказывает услуги из записи');
+
+      await client.query('UPDATE appointments SET slot_id = $2 WHERE id = $1', [id, slotId]);
+    });
+
+    res.json({ appointment_id: id, slot_id: slotId });
+  } catch (err) {
+    bookingError(res, err, 'Не удалось перенести запись');
+  }
+});
+
 const toNum = (v) => (v === null || v === undefined || v === '' || typeof v === 'boolean') ? NaN : Number(v);
 
-// Проверяет и приводит тело запроса. partial = true для PATCH: проверяются только присланные поля.
-// Фронтенд тоже проверяет форму, но это лишь удобство: запрос можно отправить и мимо страницы.
 function parseServiceBody(body, partial) {
   const b = body ?? {};
   const out = {};
@@ -551,12 +663,11 @@ function parseServiceBody(body, partial) {
     if (!ids || !ids.every((n) => Number.isInteger(n) && n > 0)) {
       throw new HttpError(400, 'Некорректный список врачей');
     }
-    out.specialist_ids = [...new Set(ids)];   // без дублей: иначе нарушится PK (specialist_id, service_id)
+    out.specialist_ids = [...new Set(ids)];
   }
   return out;
 }
 
-// COMMIT при успехе, ROLLBACK при любой ошибке, соединение всегда возвращается в пул.
 async function inTransaction(fn) {
   const client = await pool.connect();
   try {
@@ -572,8 +683,6 @@ async function inTransaction(fn) {
   }
 }
 
-// Полностью заменяет список врачей услуги. Уже созданные записи не затрагиваются:
-// appointment_services ссылается на услугу, а не на связь «врач ↔ услуга».
 async function setServiceSpecialists(client, serviceId, ids) {
   await client.query('DELETE FROM specialist_services WHERE service_id = $1', [serviceId]);
   if (ids.length) {
@@ -593,7 +702,6 @@ function serviceError(res, err, fallback) {
 
 app.get('/api/admin/services', async (req, res) => {
   try {
-    // В отличие от публичного /api/services, здесь и скрытые услуги (is_active = false).
     const result = await pool.query(
       `SELECT s.id, s.name, s.description, s.price, s.duration_min, s.is_active,
               s.category_id, c.name AS category_name,
@@ -610,7 +718,6 @@ app.get('/api/admin/services', async (req, res) => {
   }
 });
 
-// Справочники для выпадающих списков формы. Отдельный путь, чтобы не пересекаться с /services/:id.
 app.get('/api/admin/service-options', async (req, res) => {
   try {
     const [categories, specialists] = await Promise.all([
@@ -654,7 +761,6 @@ app.patch('/api/admin/services/:id', async (req, res) => {
     if (Object.keys(d).length === 0) throw new HttpError(400, 'Нет данных для изменения');
 
     await inTransaction(async (client) => {
-      // COALESCE($n, колонка): null значит «поле не меняем».
       const upd = await client.query(
         `UPDATE services
             SET name         = COALESCE($2, name),
@@ -678,7 +784,6 @@ app.patch('/api/admin/services/:id', async (req, res) => {
   }
 });
 
-// --- Медицинская карта ---
 const RECORD_TEXT_MAX = 2000;
 
 function parseRecordBody(body) {
@@ -705,12 +810,9 @@ app.post('/api/admin/appointments/:id/complete', async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Некорректный id записи');
 
-    // Валидируем ДО транзакции: незачем занимать соединение и держать блокировку из-за кривой формы.
     const rec = parseRecordBody(req.body);
 
     await inTransaction(async (client) => {
-      // Тот же атомарный UPDATE, что и в PATCH: при двойном клике второй запрос дождётся
-      // первого, увидит status = 'completed' и получит 0 строк, а значит 409, а не дубль карты.
       const upd = await client.query(
         `UPDATE appointments
             SET status = 'completed'
@@ -725,7 +827,6 @@ app.post('/api/admin/appointments/:id/complete', async (req, res) => {
         throw new HttpError(409, `Нельзя провести запись в статусе «${from}»`);
       }
 
-      // Если этот INSERT упадёт, ROLLBACK откатит и UPDATE выше.
       await client.query(
         `INSERT INTO medical_records (appointment_id, complaint, diagnosis, treatment, weight)
          VALUES ($1, $2, $3, $4, $5)`,
@@ -735,15 +836,13 @@ app.post('/api/admin/appointments/:id/complete', async (req, res) => {
 
     res.status(201).json({ appointment_id: id, status: 'completed' });
   } catch (err) {
-    if (err.code === '23505') {   // PK (appointment_id): карта уже есть
+    if (err.code === '23505') {
       return res.status(409).json({ error: 'Медкарта для этой записи уже существует' });
     }
     sendError(res, err, 'Не удалось провести приём');
   }
 });
 
-// clientId = null: админ видит любую карту. Число: клиент видит только карту своей записи.
-// Тот же приём COALESCE, что и в GET /api/admin/appointments.
 async function findRecord(appointmentId, clientId = null) {
   const result = await pool.query(
     `SELECT mr.complaint, mr.diagnosis, mr.treatment, mr.weight, mr.created_at
@@ -772,7 +871,6 @@ app.get('/api/me/appointments/:id/record', requireAuth, async (req, res) => {
   try {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Некорректный id записи');
-    // Чужая запись и несуществующая дают одинаковый 404: не подсказываем, что id занят.
     const record = await findRecord(id, req.session.userId);
     if (!record) throw new HttpError(404, 'Медкарта не найдена');
     res.json(record);
@@ -781,18 +879,24 @@ app.get('/api/me/appointments/:id/record', requireAuth, async (req, res) => {
   }
 });
 
-// --- Клиенты ---
 app.get('/api/admin/clients', async (req, res) => {
   try {
+    const q = String(req.query.q ?? '').trim().slice(0, 100);
+    const digits = q.replace(/\D/g, '');
+    const namePattern = q ? `%${q.replace(/[\\%_]/g, '\\$&')}%` : null;
+    const phonePattern = digits.length >= 3 ? `%${digits}%` : null;
+
     const result = await pool.query(
       `SELECT u.id, u.full_name, u.phone, u.email,
               (SELECT count(*)::int FROM appointments a
                 WHERE a.client_id = u.id AND a.status <> 'cancelled') AS visits,
-              COALESCE((SELECT json_agg(json_build_object('name', p.name, 'species', p.species) ORDER BY p.id)
+              COALESCE((SELECT json_agg(json_build_object('id', p.id, 'name', p.name, 'species', p.species) ORDER BY p.id)
                           FROM pets p WHERE p.owner_id = u.id), '[]'::json) AS pets
          FROM users u
         WHERE u.role = 'client'
-        ORDER BY u.full_name`
+          AND ($1::text IS NULL OR u.full_name ILIKE $1 OR u.phone LIKE $2::text)
+        ORDER BY u.full_name`,
+      [namePattern, phonePattern]
     );
     res.json(result.rows);
   } catch (err) {
@@ -800,22 +904,17 @@ app.get('/api/admin/clients', async (req, res) => {
   }
 });
 
-// --- Расписание дня ---
 const CLINIC_TZ = 'Europe/Minsk';
 
 app.get('/api/admin/schedule', async (req, res) => {
   try {
     const date = String(req.query.date ?? '');
-    // Формат ГГГГ-ММ-ДД плюс проверка, что дата существует: 2026-02-31 JS «докрутит» до марта,
-    // строки перестанут совпадать, и мы вернём 400, а не 500 от Postgres.
     const parsed = new Date(`${date}T00:00:00Z`);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(parsed.getTime()) ||
       parsed.toISOString().slice(0, 10) !== date) {
       throw new HttpError(400, 'Укажите дату в формате ГГГГ-ММ-ДД');
     }
 
-    // Врачей не фильтруем по is_active: у отключённого врача на этот день могут быть
-    // живые записи, и админ должен их видеть.
     const result = await pool.query(
       `SELECT sl.id AS slot_id, sl.specialist_id,
               d.full_name AS doctor_name, d.specialization,
@@ -846,11 +945,10 @@ app.get('/api/admin/schedule', async (req, res) => {
   }
 });
 
-// --- Слоты: блокировка и генерация ---
 const isRealDate = (s) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
   const d = new Date(`${s}T00:00:00Z`);
-  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;   // 2026-02-31 → false
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
 };
 const toMinutes = (s) => {
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(s ?? ''));
@@ -867,13 +965,9 @@ app.patch('/api/admin/slots/:id', async (req, res) => {
     if (typeof block !== 'boolean') throw new HttpError(400, 'is_blocked должен быть true или false');
 
     await inTransaction(async (client) => {
-      // Шаг 1: блокируем строку слота. Бронирование берёт ту же блокировку,
-      // поэтому две операции над одним слотом идут строго по очереди.
       const slot = await client.query('SELECT id FROM slots WHERE id = $1 FOR UPDATE', [id]);
       if (!slot.rowCount) throw new HttpError(404, 'Слот не найден');
 
-      // Шаг 2: проверка отдельным запросом ПОСЛЕ блокировки. Он получит свежий снимок данных
-      // и увидит запись, которую успели закоммитить, пока мы ждали блокировку.
       if (block) {
         const busy = await client.query(
           `SELECT 1 FROM appointments WHERE slot_id = $1 AND status <> 'cancelled'`,
@@ -901,7 +995,6 @@ app.post('/api/admin/slots/generate', async (req, res) => {
     const to = String(b.date_to ?? '');
     if (!isRealDate(from) || !isRealDate(to)) throw new HttpError(400, 'Укажите даты начала и конца');
 
-    // «Сегодня» по времени клиники. Даты в формате ГГГГ-ММ-ДД сравниваются как обычные строки.
     const today = new Date().toLocaleDateString('sv-SE', { timeZone: CLINIC_TZ });
     if (from < today) throw new HttpError(400, 'Нельзя создавать расписание на прошедшие дни');
 
@@ -930,10 +1023,6 @@ app.post('/api/admin/slots/generate', async (req, res) => {
     if (!doctor.rowCount) throw new HttpError(404, 'Врач не найден');
     if (!doctor.rows[0].is_active) throw new HttpError(409, 'Врач отключён');
 
-    // Все дни и все слоты внутри дня строит БД: generate_series(0, n) даёт числа 0..n,
-    // от них считаем сдвиг. Время собирается как «местное» (timestamp без пояса),
-    // а AT TIME ZONE превращает его в момент времени по часам клиники.
-    // ON CONFLICT ... DO NOTHING пропускает уже существующие слоты, поэтому повтор безопасен.
     const result = await pool.query(
       `INSERT INTO slots (specialist_id, starts_at, ends_at)
        SELECT $1::int,
@@ -956,6 +1045,16 @@ app.post('/api/admin/slots/generate', async (req, res) => {
   } catch (err) {
     sendError(res, err, 'Не удалось создать расписание');
   }
+});
+
+app.use('/api', (req, res) => res.status(404).json({ error: 'Маршрут не найден' }));
+
+app.use((err, req, res, next) => {
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Некорректный JSON в теле запроса' });
+  }
+  console.error(err);
+  res.status(500).json({ error: 'Ошибка сервера' });
 });
 
 app.listen(PORT, () => console.log(`http://localhost:${PORT}`));

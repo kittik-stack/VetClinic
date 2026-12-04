@@ -1,4 +1,3 @@
-//базовый класс
   class Handler {
   setNext(handler) {
     this.next = handler;

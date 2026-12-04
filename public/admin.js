@@ -3,16 +3,13 @@
 const STATUS = { pending: 'Ожидает', confirmed: 'Подтверждена', completed: 'Проведён', cancelled: 'Отменена' };
 const SPECIES = { dog: 'собака', cat: 'кошка', rodent: 'грызун', bird: 'птица', other: 'другое' };
 
-// Какие кнопки показывать для текущего статуса. Это только удобство интерфейса.
-// Реально переходы проверяет сервер (FROM_STATUSES в app.js).
 const ACTIONS = {
-  pending: [['confirmed', 'Подтвердить'], ['cancelled', 'Отменить']],
-  confirmed: [['completed', 'Провести'], ['cancelled', 'Отменить']],
+  pending: [['confirmed', 'Подтвердить'], ['move', 'Перенести'], ['cancelled', 'Отменить']],
+  confirmed: [['completed', 'Провести'], ['move', 'Перенести'], ['cancelled', 'Отменить']],
   completed: [],
   cancelled: []
 };
 
-/* ===== ПОМОЩНИКИ ===== */
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = (n) => Number(n).toLocaleString('ru-RU') + ' BYN';
@@ -21,16 +18,17 @@ const fmtPhone = (p) => String(p).replace(/^\+375(\d{2})(\d{3})(\d{2})(\d{2})$/,
 const initials = (n) => String(n).split(' ').filter(Boolean).map((w) => w[0]).slice(0, 2).join('').toUpperCase();
 
 let nav = 0;
-let current = '';                 // какой раздел сейчас открыт
-let schedReq = 0;                 // номер запроса расписания: устаревший ответ не перетрёт новый
-// 'sv-SE' даёт ГГГГ-ММ-ДД по ЛОКАЛЬНОМУ времени. toISOString() считал бы по UTC,
-// и после полуночи вернул бы вчерашнюю дату.
+let current = '';
+let schedReq = 0;
 const ymd = (d) => d.toLocaleDateString('sv-SE');
 let schedDate = ymd(new Date());
 const hm = (d) => new Date(d).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 const shiftDay = (s, n) => { const [y, m, d] = s.split('-').map(Number); return ymd(new Date(y, m - 1, d + n)); }; let apptFilter = '';
 let services = [];
 let clients = [];
+let clientQuery = '';
+let clientReq = 0;
+let clientTimer;
 
 async function api(url, method = 'GET', body) {
   const res = await fetch(url, {
@@ -58,7 +56,6 @@ function showDenied() {
   $('#view').innerHTML = '<div class="empty">Эта страница только для администраторов.</div>';
 }
 
-/* ===== РАЗДЕЛЫ ===== */
 const VIEWS = {
   appointments: { title: 'Записи', render: renderAppointments },
   services: { title: 'Управление услугами', render: renderServices },
@@ -74,7 +71,6 @@ function go(name) {
   VIEWS[name].render();
 }
 
-/* --- Записи --- */
 function renderAppointments() {
   const t = ++nav;
   $('#view').innerHTML = `
@@ -85,6 +81,7 @@ function renderAppointments() {
           ${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${apptFilter === k ? 'selected' : ''}>${v}</option>`).join('')}
         </select>
       </label>
+      <button class="btn" data-act="book" style="margin-left:auto">Записать клиента</button>
     </div>
     <div id="appt-table"><p class="muted">Загрузка…</p></div>`;
   loadAppointments(t);
@@ -93,8 +90,9 @@ function renderAppointments() {
 function actionsHtml(a) {
   const list = ACTIONS[a.status] || [];
   if (!list.length) return '<span class="muted">—</span>';
-  return `<div class="row" style="justify-content:flex-end">${list.map(([to, label]) =>
-    `<button class="link${to === 'cancelled' ? ' danger' : ''}" data-act="status" data-id="${a.appointment_id}" data-to="${to}">${label}</button>`
+  return `<div class="row" style="justify-content:flex-end">${list.map(([to, label]) => to === 'move'
+    ? `<button class="link" data-act="move" data-id="${a.appointment_id}">${label}</button>`
+    : `<button class="link${to === 'cancelled' ? ' danger' : ''}" data-act="status" data-id="${a.appointment_id}" data-to="${to}">${label}</button>`
   ).join('')}</div>`;
 }
 
@@ -129,16 +127,15 @@ function refreshView() {
 
 async function changeStatus(btn, id, to) {
   if (to === 'cancelled' && !confirm('Отменить запись? Время снова станет доступным для записи.')) return;
-  btn.disabled = true;                                   // защита от двойного клика
+  btn.disabled = true;
   try {
     await api(`/api/admin/appointments/${id}/status`, 'PATCH', { status: to });
   } catch (err) {
-    alert(err.message);                                  // например, 409: статус уже изменил другой админ
+    alert(err.message);
   }
-  refreshView();                                 // всегда перечитываем: показываем правду сервера
+  refreshView();
 }
 
-/* --- Медкарта --- */
 const recordHtml = (r) => `
   <dl>
     <dt>Жалобы</dt><dd>${esc(r.complaint)}</dd>
@@ -165,9 +162,8 @@ function openRecordForm(id) {
     const f = e.target.elements;
     const err = e.target.querySelector('.err');
     const btn = e.target.querySelector('.btn');
-    btn.disabled = true;                                  // защита от двойного клика
+    btn.disabled = true;
     try {
-      // Правила проверяет сервер; здесь только собираем данные.
       await api(`/api/admin/appointments/${id}/complete`, 'POST', {
         complaint: f.complaint.value,
         diagnosis: f.diagnosis.value,
@@ -175,7 +171,7 @@ function openRecordForm(id) {
         weight: f.weight.value
       });
       $('#dlg').close();
-      refreshView();                                      // перечитываем: статус уже completed
+      refreshView();
     } catch (ex) {
       err.textContent = ex.message;
       btn.disabled = false;
@@ -187,7 +183,7 @@ async function toggleRecord(btn, id) {
   const box = $(`#rec-${id}`);
   if (!box) return;
   if (!box.hidden) { box.hidden = true; return; }
-  if (!box.dataset.loaded) {                              // грузим один раз, потом из DOM
+  if (!box.dataset.loaded) {
     btn.disabled = true;
     try {
       box.innerHTML = recordHtml(await api(`/api/admin/appointments/${id}/record`));
@@ -201,7 +197,160 @@ async function toggleRecord(btn, id) {
   box.hidden = false;
 }
 
-/* --- Расписание --- */
+async function openBookForm() {
+  let serviceList;
+  try {
+    serviceList = await api('/api/services');
+  } catch (err) {
+    alert(err.message);
+    return;
+  }
+
+  $('#dlg-body').innerHTML = `
+    <h3>Запись клиента по телефону</h3>
+    <form class="form" id="book-form" novalidate>
+      <label>Телефон или ФИО клиента <input name="q" type="search" placeholder="+375 29 123-45-67" autocomplete="off"></label>
+      <label>Клиент <select name="client_id" disabled><option value="">Введите запрос выше</option></select></label>
+      <label>Питомец <select name="pet_id" disabled><option value="">Сначала выберите клиента</option></select></label>
+      <label>Услуга
+        <select name="service_id">
+          <option value="">Выберите…</option>
+          ${serviceList.map((s) => `<option value="${s.id}">${esc(s.name)} — ${money(s.price)}</option>`).join('')}
+        </select>
+      </label>
+      <label>Время <select name="slot_id" disabled><option value="">Сначала выберите услугу</option></select></label>
+      <p class="err"></p>
+      <div class="row"><button class="btn">Записать</button><button type="button" class="link" data-close>Отмена</button></div>
+    </form>`;
+  $('#dlg').showModal();
+
+  const form = $('#book-form');
+  const f = form.elements;
+  const err = form.querySelector('.err');
+  let found = [];
+  let searchTimer;
+  let searchReq = 0;
+  let slotReq = 0;
+
+  const setOptions = (select, items, hint, empty) => {
+    select.innerHTML = items.length
+      ? `<option value="">${hint}</option>` + items.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('')
+      : `<option value="">${empty}</option>`;
+    select.disabled = !items.length;
+  };
+
+  f.q.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    const q = f.q.value.trim();
+    if (!q) {
+      found = [];
+      setOptions(f.client_id, [], '', 'Введите запрос выше');
+      setOptions(f.pet_id, [], '', 'Сначала выберите клиента');
+      return;
+    }
+    searchTimer = setTimeout(async () => {
+      const req = ++searchReq;
+      try {
+        const list = await api(`/api/admin/clients?q=${encodeURIComponent(q)}`);
+        if (req !== searchReq) return;
+        found = list;
+        setOptions(f.client_id, list.map((c) => ({ value: c.id, label: `${c.full_name} · ${fmtPhone(c.phone)}` })),
+          'Выберите клиента…', 'Никого не найдено');
+        setOptions(f.pet_id, [], '', 'Сначала выберите клиента');
+        if (list.length === 1) {
+          f.client_id.value = String(list[0].id);
+          f.client_id.dispatchEvent(new Event('change'));
+        }
+      } catch (ex) {
+        err.textContent = ex.message;
+      }
+    }, 300);
+  });
+
+  f.client_id.addEventListener('change', () => {
+    const c = found.find((x) => String(x.id) === f.client_id.value);
+    const pets = c ? c.pets.map((p) => ({ value: p.id, label: `${p.name} (${SPECIES[p.species] || p.species})` })) : [];
+    setOptions(f.pet_id, pets, 'Выберите питомца…', c ? 'У клиента нет питомцев' : 'Сначала выберите клиента');
+  });
+
+  f.service_id.addEventListener('change', async () => {
+    const serviceId = f.service_id.value;
+    if (!serviceId) {
+      setOptions(f.slot_id, [], '', 'Сначала выберите услугу');
+      return;
+    }
+    const req = ++slotReq;
+    try {
+      const slots = await api(`/api/slots?service_id=${encodeURIComponent(serviceId)}`);
+      if (req !== slotReq) return;
+      setOptions(f.slot_id, slots.map((s) => ({ value: s.slot_id, label: `${fmtDate(s.starts_at)} — ${s.doctor}` })),
+        'Выберите время…', 'Свободного времени нет');
+    } catch (ex) {
+      err.textContent = ex.message;
+    }
+  });
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = form.querySelector('.btn');
+    btn.disabled = true;
+    err.textContent = '';
+    try {
+      await api('/api/admin/appointments', 'POST', {
+        client_id: f.client_id.value,
+        pet_id: f.pet_id.value,
+        service_id: f.service_id.value,
+        slot_id: f.slot_id.value
+      });
+      $('#dlg').close();
+      refreshView();
+    } catch (ex) {
+      err.textContent = ex.message;
+      btn.disabled = false;
+      f.service_id.dispatchEvent(new Event('change'));
+    }
+  });
+}
+
+async function openMoveForm(id) {
+  let slots;
+  try {
+    slots = await api(`/api/admin/appointments/${id}/slots`);
+  } catch (err) {
+    alert(err.message);
+    return;
+  }
+
+  $('#dlg-body').innerHTML = `
+    <h3>Перенос записи</h3>
+    <form class="form" id="move-form" novalidate>
+      <label>Новое время
+        <select name="slot_id">
+          <option value="">${slots.length ? 'Выберите…' : 'Свободного времени нет'}</option>
+          ${slots.map((s) => `<option value="${s.slot_id}">${fmtDate(s.starts_at)} — ${esc(s.doctor)}</option>`).join('')}
+        </select>
+      </label>
+      <p class="err"></p>
+      <div class="row"><button class="btn">Перенести</button><button type="button" class="link" data-close>Отмена</button></div>
+    </form>`;
+  $('#dlg').showModal();
+
+  $('#move-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const err = e.target.querySelector('.err');
+    const btn = e.target.querySelector('.btn');
+    btn.disabled = true;
+    try {
+      await api(`/api/admin/appointments/${id}/slot`, 'PATCH', { slot_id: e.target.elements.slot_id.value });
+      $('#dlg').close();
+      refreshView();
+    } catch (ex) {
+      err.textContent = ex.message;
+      btn.disabled = false;
+    }
+  });
+}
+
 function renderSchedule() {
   const t = ++nav;
   $('#view').innerHTML = `
@@ -221,15 +370,15 @@ async function setSlotBlocked(btn, id, block) {
   try {
     await api(`/api/admin/slots/${id}`, 'PATCH', { is_blocked: block });
   } catch (err) {
-    alert(err.message);                       // например, 409: на слот уже есть запись
+    alert(err.message);
   }
-  loadSchedule(nav);                          // всегда перечитываем: показываем правду сервера
+  loadSchedule(nav);
 }
 
 async function openGenerateForm() {
   let opts;
   try {
-    opts = await api('/api/admin/service-options');   // тот же справочник врачей, что и в форме услуги
+    opts = await api('/api/admin/service-options');
   } catch (err) {
     alert(err.message);
     return;
@@ -268,7 +417,6 @@ async function openGenerateForm() {
     btn.disabled = true;
     try {
       const from = f.date_from.value;
-      // Границы и формат проверяет сервер; здесь только собираем данные.
       const r = await api('/api/admin/slots/generate', 'POST', {
         specialist_id: f.specialist_id.value,
         date_from: from,
@@ -279,7 +427,7 @@ async function openGenerateForm() {
         weekdays_only: f.weekdays_only.checked
       });
       $('#dlg').close();
-      setSchedDate(from);                      // прыгаем на первый день, чтобы сразу увидеть результат
+      setSchedDate(from);
       alert(r.created ? `Создано слотов: ${r.created}` : 'Новых слотов нет: все уже существуют');
     } catch (ex) {
       err.textContent = ex.message;
@@ -298,7 +446,6 @@ function setSchedDate(s) {
 function slotHtml(s) {
   const time = `${hm(s.starts_at)}–${hm(s.ends_at)}`;
   if (s.appointment_id) {
-    // actionsHtml берёт a.status и a.appointment_id: строка слота подходит без изменений
     return `<div class="slot slot--${esc(s.status)}">
       <div class="slot__top"><b>${time}</b><span class="tag ${esc(s.status)}">${esc(STATUS[s.status] || s.status)}</span></div>
       <div>${esc(s.client_name)} · ${esc(s.pet_name)}</div>
@@ -323,7 +470,7 @@ async function loadSchedule(t) {
   try {
     const slots = await api(`/api/admin/schedule?date=${encodeURIComponent(schedDate)}`);
     const box = $('#sched-body');
-    if (t !== nav || req !== schedReq || !box) return;     // ушли в другой раздел или есть более новый запрос
+    if (t !== nav || req !== schedReq || !box) return;
 
     if (!slots.length) {
       box.innerHTML = '<div class="empty">На этот день расписания нет.</div>';
@@ -353,9 +500,6 @@ async function loadSchedule(t) {
   }
 }
 
-
-
-/* --- Услуги --- */
 let options = { categories: [], specialists: [] };
 
 async function renderServices() {
@@ -382,7 +526,6 @@ async function renderServices() {
   }
 }
 
-// Справочники (категории, врачи) подгружаем при каждом открытии формы, чтобы они были свежими.
 async function openServiceForm(s) {
   try {
     options = await api('/api/admin/service-options');
@@ -431,7 +574,6 @@ function serviceForm(s) {
     const btn = e.target.querySelector('.btn');
     btn.disabled = true;
     try {
-      // Границы значений проверяет сервер; здесь только собираем данные.
       const body = {
         name: fd.get('name'),
         description: fd.get('description'),
@@ -462,16 +604,24 @@ async function toggleService(id) {
   renderServices();
 }
 
-
-/* --- Клиенты --- */
-async function renderClients() {
+function renderClients() {
   const t = ++nav;
-  $('#view').innerHTML = '<p class="muted">Загрузка…</p>';
+  $('#view').innerHTML = `
+    <div class="toolbar">
+      <input class="search" type="search" id="client-search" placeholder="Поиск по телефону или ФИО" value="${esc(clientQuery)}" autocomplete="off">
+    </div>
+    <div id="clients-table"><p class="muted">Загрузка…</p></div>`;
+  loadClients(t);
+}
+
+async function loadClients(t) {
+  const req = ++clientReq;
   try {
-    const list = await api('/api/admin/clients');
-    if (t !== nav) return;
+    const list = await api('/api/admin/clients' + (clientQuery ? `?q=${encodeURIComponent(clientQuery)}` : ''));
+    const box = $('#clients-table');
+    if (t !== nav || req !== clientReq || !box) return;
     clients = list;
-    $('#view').innerHTML = list.length ? `<div class="tbl"><table>
+    box.innerHTML = list.length ? `<div class="tbl"><table>
       <tr><th>Клиент</th><th>Телефон</th><th>Email</th><th>Питомцы</th><th>Визитов</th><th></th></tr>
       ${list.map((c) => `<tr>
         <td><b>${esc(c.full_name)}</b></td>
@@ -481,9 +631,10 @@ async function renderClients() {
         <td>${c.visits}</td>
         <td class="act"><button class="link" data-act="history" data-id="${c.id}">История</button></td>
       </tr>`).join('')}
-    </table></div>` : '<div class="empty">Клиентов пока нет.</div>';
+    </table></div>` : `<div class="empty">${clientQuery ? 'Никого не найдено.' : 'Клиентов пока нет.'}</div>`;
   } catch (err) {
-    if (t === nav) $('#view').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    const box = $('#clients-table');
+    if (t === nav && req === clientReq && box) box.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
 }
 
@@ -502,7 +653,6 @@ async function showHistory(id) {
           <div class="visit__top"><span>${fmtDate(a.starts_at)}</span><span class="tag ${esc(a.status)}">${esc(STATUS[a.status] || a.status)}</span></div>
           <span>${esc(a.pet_name)} · ${esc(a.services || '—')}</span>
           <span class="muted">${esc(a.doctor_name)} · ${money(a.total)}</span>
-                    <span class="muted">${esc(a.doctor_name)} · ${money(a.total)}</span>
           ${a.status === 'completed' ? `
             <div><button class="link" data-act="record" data-id="${a.appointment_id}">Медкарта</button></div>
             <div class="record" id="rec-${a.appointment_id}" hidden></div>` : ''}
@@ -514,7 +664,6 @@ async function showHistory(id) {
   }
 }
 
-/* ===== СОБЫТИЯ ===== */
 document.addEventListener('click', async (e) => {
   const t = e.target.closest('button');
   if (!t) return;
@@ -523,12 +672,15 @@ document.addEventListener('click', async (e) => {
 
   const id = Number(t.dataset.id);
   switch (t.dataset.act) {
-        case 'status':
-      if (t.dataset.to === 'completed') openRecordForm(id);   // «Провести» теперь открывает форму
+    case 'status':
+      if (t.dataset.to === 'completed') openRecordForm(id);
       else changeStatus(t, id, t.dataset.to);
       break;
     case 'record': toggleRecord(t, id); break;
-    case 'edit': { const s = services.find((x) => x.id === id); if (s) openServiceForm(s); break; } case 'toggle': toggleService(id); break;
+    case 'edit': { const s = services.find((x) => x.id === id); if (s) openServiceForm(s); break; }
+    case 'toggle': toggleService(id); break;
+    case 'move': openMoveForm(id); break;
+    case 'book': openBookForm(); break;
     case 'history': showHistory(id); break;
     case 'site': location.href = '/'; break;
     case 'day': setSchedDate(shiftDay(schedDate, Number(t.dataset.n))); break;
@@ -536,7 +688,7 @@ document.addEventListener('click', async (e) => {
     case 'block': setSlotBlocked(t, id, t.dataset.to === '1'); break;
     case 'gen': openGenerateForm(); break;
     case 'logout':
-      try { await api('/api/auth/logout', 'POST'); } catch (err) { /* всё равно уходим */ }
+      try { await api('/api/auth/logout', 'POST'); } catch (err) { }
       location.href = '/';
       break;
   }
@@ -544,6 +696,15 @@ document.addEventListener('click', async (e) => {
 
 $('#dlg').addEventListener('click', (e) => { if (e.target === $('#dlg')) $('#dlg').close(); });
 $('#add').addEventListener('click', () => openServiceForm(null));
+
+document.addEventListener('input', (e) => {
+  if (e.target.id !== 'client-search') return;
+  clearTimeout(clientTimer);
+  clientTimer = setTimeout(() => {
+    clientQuery = e.target.value.trim();
+    loadClients(nav);
+  }, 300);
+});
 
 document.addEventListener('change', (e) => {
   if (e.target.id === 'sched-date' && e.target.value) setSchedDate(e.target.value);

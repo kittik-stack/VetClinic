@@ -1,4 +1,3 @@
-//сборка цепочки хендлеров
 const { RequiredFieldsHandler, PhoneHandler } = require('./handlers');
 
 const chain = new RequiredFieldsHandler(['phone', 'password']);

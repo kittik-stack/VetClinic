@@ -4,6 +4,7 @@ const $ = (sel) => document.querySelector(sel);
 
 const SPECIES = { dog: 'Собака', cat: 'Кошка', rodent: 'Грызун', bird: 'Птица', other: 'Другое' };
 const STATUS = { pending: 'Ожидает', confirmed: 'Подтверждена', completed: 'Проведён', cancelled: 'Отменена' };
+const CANCELABLE = ['pending', 'confirmed'];
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
@@ -49,6 +50,10 @@ function bindAuthForm(form, url) {
 }
 
 function showCabinet(user) {
+  if (user.role === 'admin') {
+    location.href = 'admin.html';
+    return;
+  }
   $('#guest').hidden = true;
   $('#cabinet').hidden = false;
   $('#user-name').textContent = user.full_name;
@@ -65,7 +70,6 @@ const plural = (n, one, few, many) => {
   return many;
 };
 
-// iso = 'ГГГГ-ММ-ДД'. Считаем полные месяцы, чтобы щенок не получался «0 лет».
 function petAge(iso) {
   if (!iso) return '';
   const [y, m, d] = iso.split('-').map(Number);
@@ -155,7 +159,7 @@ $('#book-form').addEventListener('submit', async (e) => {
     return;
   }
 
-  btn.disabled = true; // защита от двойного клика
+  btn.disabled = true;
   msg.className = 'msg is-info';
   msg.textContent = 'Подождите...';
 
@@ -164,7 +168,7 @@ $('#book-form').addEventListener('submit', async (e) => {
     msg.className = 'msg is-ok';
     msg.textContent = data.message;
     loadAppointments();
-    loadSlots();       
+    loadSlots();
   } catch (err) {
     msg.className = 'msg';
     msg.textContent = err.message;
@@ -186,7 +190,8 @@ async function loadAppointments() {
         </div>
         <p class="visit__meta">${esc(a.pet_name)} · ${esc(a.services || 'без услуг')}</p>
         <p class="visit__meta">${esc(a.doctor_name)} · <span class="visit__price">${fmtPrice(a.total)}</span></p>
-                <p class="visit__meta">${esc(a.doctor_name)} · <span class="visit__price">${fmtPrice(a.total)}</span></p>
+        ${CANCELABLE.includes(a.status) && new Date(a.starts_at) > new Date()
+          ? `<button class="visit__cancel" type="button" data-cancel="${a.appointment_id}">Отменить запись</button>` : ''}
         ${a.status === 'completed' ? `
           <button class="visit__link" type="button" data-record="${a.appointment_id}">Медкарта</button>
           <div class="record" id="rec-${a.appointment_id}" hidden></div>` : ''}
@@ -290,10 +295,23 @@ async function toggleRecord(btn) {
   box.hidden = false;
 }
 
-// Делегирование: список перерисовывается через innerHTML, поэтому слушаем контейнер, а не кнопки.
+async function cancelAppointment(btn) {
+  if (!confirm('Отменить запись? Время освободится для других клиентов.')) return;
+  btn.disabled = true;
+  try {
+    await request(`/api/me/appointments/${btn.dataset.cancel}/cancel`, 'POST');
+  } catch (err) {
+    alert(err.message);
+  }
+  loadAppointments();
+  loadSlots();
+}
+
 $('#appointments-list').addEventListener('click', (e) => {
-  const btn = e.target.closest('[data-record]');
-  if (btn) toggleRecord(btn);
+  const record = e.target.closest('[data-record]');
+  if (record) return toggleRecord(record);
+  const cancel = e.target.closest('[data-cancel]');
+  if (cancel) cancelAppointment(cancel);
 });
 
 init();
